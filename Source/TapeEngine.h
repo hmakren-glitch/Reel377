@@ -1,0 +1,276 @@
+// Framework-independent DSP core (C++17). No allocations after prepare().
+#pragma once
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+namespace reel {
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr int kOS = 4;                 // oversampling factor
+constexpr int kTaps = 129;             // linear-phase FIR, at the oversampled rate
+constexpr int kOsLatency = (kTaps - 1) / kOS;   // up + down, in base samples (= 32)
+constexpr double kRefPeak = 0.125892541;        // 0 VU = sine at -18 dBFS peak
+
+struct Params {
+    double inGainL = 1.0, inGainR = 1.0, outGain = 1.0; // linear
+    int speed = 0;        // 0 = 7.5, 1 = 3.75, 2 = 1.875 ips
+    int tape = 0;         // 0 = Normal, 1 = Special
+    bool tapeMonitor = true;
+    double mix = 1.0;     // 0..1
+    double hiss = 0.5;    // 1.0 = service manual S/N
+    double wow = 1.0;     // 1.0 = service manual wow & flutter limit
+};
+
+struct Smoother {
+    double v = 0, target = 0, a = 0;
+    void prepare(double fs, double seconds) { a = 1.0 - std::exp(-1.0 / (seconds * fs)); }
+    void snap(double x) { v = target = x; }
+    double next() { v += a * (target - v); return v; }
+};
+
+// Direct form II transposed biquad
+struct Biquad {
+    double b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0;
+    void reset() { z1 = z2 = 0; }
+    double process(double x) {
+        const double y = b0 * x + z1;
+        z1 = b1 * x - a1 * y + z2;
+        z2 = b2 * x - a2 * y;
+        return y;
+    }
+    void set(double B0, double B1, double B2, double A0, double A1, double A2) {
+        b0 = B0 / A0; b1 = B1 / A0; b2 = B2 / A0; a1 = A1 / A0; a2 = A2 / A0;
+    }
+    void lowpass(double fs, double f, double q) {
+        const double w = 2 * kPi * std::min(f, 0.45 * fs) / fs, c = std::cos(w), al = std::sin(w) / (2 * q);
+        set((1 - c) / 2, 1 - c, (1 - c) / 2, 1 + al, -2 * c, 1 - al);
+    }
+    void highpass(double fs, double f, double q) {
+        const double w = 2 * kPi * f / fs, c = std::cos(w), al = std::sin(w) / (2 * q);
+        set((1 + c) / 2, -(1 + c), (1 + c) / 2, 1 + al, -2 * c, 1 - al);
+    }
+    void peak(double fs, double f, double q, double dB) {
+        const double w = 2 * kPi * f / fs, c = std::cos(w), al = std::sin(w) / (2 * q), A = std::pow(10.0, dB / 40);
+        set(1 + al * A, -2 * c, 1 - al * A, 1 + al / A, -2 * c, 1 - al / A);
+    }
+    // (1 + sT1) / (1 + sT2), bilinear. inverse == true swaps zero and pole.
+    void shelf(double fs, double t1, double t2, bool inverse) {
+        const double k1 = 2 * fs * t1, k2 = 2 * fs * t2;
+        if (!inverse) set(1 + k1, 1 - k1, 0, 1 + k2, 1 - k2, 0);
+        else          set(1 + k2, 1 - k2, 0, 1 + k1, 1 - k1, 0);
+    }
+};
+
+// Windowed-sinc 4x up/down sampler (Kaiser, cutoff at base Nyquist)
+struct Oversampler {
+    std::array<double, kTaps> h{}, up{}, down{};
+    int upPos = 0, downPos = 0;
+    static double bessel0(double x) {
+        double s = 1, t = 1;
+        for (int k = 1; k < 40; ++k) { t *= (x / (2 * k)) * (x / (2 * k)); s += t; }
+        return s;
+    }
+    void prepare() {
+        const double beta = 8.0, fc = 0.5 / kOS;
+        const int m = (kTaps - 1) / 2;
+        double sum = 0;
+        for (int n = 0; n < kTaps; ++n) {
+            const double k = n - m, r = k / m;
+            const double sinc = (n == m) ? 2 * fc : std::sin(2 * kPi * fc * k) / (kPi * k);
+            h[n] = sinc * bessel0(beta * std::sqrt(std::max(0.0, 1 - r * r))) / bessel0(beta);
+            sum += h[n];
+        }
+        for (auto& c : h) c /= sum;
+        reset();
+    }
+    void reset() { up.fill(0); down.fill(0); upPos = downPos = 0; }
+    static void push(std::array<double, kTaps>& b, int& p, double x) { b[p] = x; p = (p + 1) % kTaps; }
+    double dot(const std::array<double, kTaps>& b, int p) const {
+        double y = 0; int i = p;
+        for (int n = 0; n < kTaps; ++n) { i = (i == 0) ? kTaps - 1 : i - 1; y += h[n] * b[i]; }
+        return y;
+    }
+    void upsample(double x, double out[kOS]) {
+        for (int j = 0; j < kOS; ++j) { push(up, upPos, j == 0 ? x * kOS : 0.0); out[j] = dot(up, upPos); }
+    }
+    double downsample(const double in[kOS]) {
+        double y = 0;
+        for (int j = 0; j < kOS; ++j) { push(down, downPos, in[j]); if (j == 0) y = dot(down, downPos); }
+        return y;
+    }
+};
+
+struct Delay {
+    std::vector<double> buf; int w = 0;
+    void prepare(int size) { buf.assign((size_t) size, 0.0); w = 0; }
+    void reset() { std::fill(buf.begin(), buf.end(), 0.0); w = 0; }
+    void push(double x) { buf[(size_t) w] = x; w = (w + 1) % (int) buf.size(); }
+    double at(int d) const { const int n = (int) buf.size(); return buf[(size_t) ((w - 1 - d + 2 * n) % n)]; }
+    double read(double d) const {           // cubic (Catmull-Rom)
+        const int i = (int) d; const double f = d - i;
+        const double a = at(i - 1), b = at(i), c = at(i + 1), e = at(i + 2);
+        return b + 0.5 * f * (c - a + f * (2 * a - 5 * b + 4 * c - e + f * (3 * (b - c) + e - a)));
+    }
+};
+
+// Response targets per [tape][speed]. Upper limit is treated as the -3 dB point.
+// Special @ 1.875 was illegible in the manual scan: 10 kHz is an assumption.
+constexpr double kHfLimit[2][3] = { { 25000, 17000, 9000 }, { 30000, 20000, 10000 } };
+constexpr double kLfLimit[2][3] = { { 20, 30, 30 }, { 20, 30, 30 } };
+constexpr double kEqTau[3]   = { 50e-6, 90e-6, 90e-6 };        // NAB (not from the manual)
+constexpr double kBumpHz[3]  = { 60, 42, 32 };                 // assumption
+constexpr double kBumpDb[3]  = { 1.5, 1.1, 0.8 };              // assumption
+constexpr double kWowRms[3]  = { 0.0009, 0.0012, 0.0017 };     // manual: 0.09/0.12/0.17 %
+constexpr double kSnrDb[2]   = { 52, 55 };                     // manual
+constexpr double kDrive[2]   = { 3.0, 2.6 };                   // tuned for ~1.2 % THD at 0 VU
+
+class Channel {
+public:
+    void prepare(double fs, int latency) {
+        os.prepare();
+        dry.prepare(latency + 8);
+        line.prepare(latency + (int) (0.02 * fs) + 8);
+        reset();
+    }
+    void reset() {
+        os.reset(); dry.reset(); line.reset();
+        for (auto* f : { &pre, &de, &lp, &hp, &bump, &dc }) f->reset();
+        prevX = 0;
+    }
+    void setVoicing(double fsOs, int speed, int tape) {
+        const double tau = kEqTau[speed], t2 = tau / (tape ? 3.5 : 4.0);
+        pre.shelf(fsOs, tau, t2, false);     // record EQ into the "tape"
+        de.shelf(fsOs, tau, t2, true);       // exact inverse on playback
+        lp.lowpass(fsOs, kHfLimit[tape][speed], 0.7071);
+        hp.highpass(fsOs, kLfLimit[tape][speed] * 0.65, 0.7071);
+        bump.peak(fsOs, kBumpHz[speed], 1.1, kBumpDb[speed] * (tape ? 0.85 : 1.0));
+        dc.highpass(fsOs, 5.0, 0.7071);
+    }
+    static double shape(double x, double a, double b) {
+        const double t = std::tanh(b);
+        return (std::tanh(a * x + b) - t) / (a * (1 - t * t));   // unity small-signal gain
+    }
+    // Returns the signal on the record/playback path, OS latency included.
+    double tapeSample(double x, double drive, double tapeMix) {
+        double up[kOS];
+        os.upsample(x, up);
+        for (double& s : up) {
+            const double preamp = shape(s, 0.35, 0.02);          // always in circuit
+            double r = pre.process(preamp);
+            const double slope = (r - prevX) * 20.0;             // crude hysteresis: lag by direction
+            prevX = r;
+            r -= 0.006 * std::tanh(slope) * std::min(1.0, std::abs(r) * 8.0);
+            double y = de.process(shape(r, drive, 0.03));
+            y = lp.process(hp.process(bump.process(y)));
+            s = dc.process(preamp + tapeMix * (y - preamp));
+        }
+        return os.downsample(up);
+    }
+    Oversampler os; Delay dry, line;
+    Biquad pre, de, lp, hp, bump, dc;
+    double prevX = 0;
+};
+
+class Engine {
+public:
+    void prepare(double sampleRate) {
+        fs = sampleRate;
+        baseDelay = (int) std::lround(0.004 * fs);              // room for wow & flutter
+        latency = kOsLatency + baseDelay;
+        for (auto& c : ch) c.prepare(fs, latency);
+        for (auto* s : { &gL, &gR, &gOut, &mix, &hiss, &wow, &monitor, &drive }) s->prepare(fs, 0.02);
+        vuA = 1.0 - std::exp(-1.0 / (0.065 * fs));              // ~300 ms to 99 %
+        speed = tape = -1;
+        first = true;
+        reset();
+    }
+    void reset() {
+        for (auto& c : ch) c.reset();
+        phase.fill(0); noise1 = noise2 = mod = 0; vu = { 0, 0 }; rng = 0x1234567u;
+    }
+    int getLatency() const { return latency; }
+    float vuDb(int c) const { return (float) (20 * std::log10(std::max(1e-6, vu[(size_t) c] / (kRefPeak * 2 / kPi)))); }
+
+    void setParams(const Params& p) {
+        gL.target = p.inGainL; gR.target = p.inGainR; gOut.target = p.outGain;
+        mix.target = p.mix; hiss.target = p.hiss; wow.target = p.wow;
+        monitor.target = p.tapeMonitor ? 1.0 : 0.0;
+        drive.target = kDrive[p.tape];
+        if (p.speed != speed || p.tape != tape) {
+            speed = p.speed; tape = p.tape;
+            for (auto& c : ch) c.setVoicing(fs * kOS, speed, tape);
+        }
+        if (first) {
+            for (auto* s : { &gL, &gR, &gOut, &mix, &hiss, &wow, &monitor, &drive }) s->snap(s->target);
+            first = false;
+        }
+    }
+
+    template <typename Sample>
+    void process(Sample* left, Sample* right, int n) {
+        for (int i = 0; i < n; ++i) {
+            const double g[2] = { gL.next(), gR.next() };
+            const double out = gOut.next(), m = mix.next(), h = hiss.next(), w = wow.next();
+            const double mon = monitor.next(), drv = drive.next();
+            // slew limit avoids clicks when the speed selector is switched
+            mod += std::clamp(transportDelay() * w * mon - mod, -0.01, 0.01); // samples, shared: one tape
+            Sample* io[2] = { left, right };
+            for (int c = 0; c < 2; ++c) {
+                if (io[c] == nullptr) continue;
+                auto& chn = ch[(size_t) c];
+                double in = io[c][i];
+                if (!std::isfinite(in)) in = 0;
+                chn.dry.push(in);
+                double y = chn.tapeSample(in * g[c], drv, mon);
+                y += mon * h * whiteNoise() * kRefPeak * 0.7071 * std::pow(10.0, -kSnrDb[tape] / 20) * 1.732;
+                chn.line.push(y);
+                y = chn.line.read(std::max(1.0, baseDelay + mod));
+                vu[(size_t) c] += vuA * (std::abs(y) - vu[(size_t) c]);
+                const double d = chn.dry.at(latency);
+                io[c][i] = (Sample) ((d + m * (y - d)) * out);
+            }
+        }
+    }
+
+private:
+    double whiteNoise() {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        return (double) rng / 2147483648.0 - 1.0;
+    }
+    // Delay modulation from the transport: one synchronous motor -> belt/idler ->
+    // stepped flywheel (capstan) -> take-up belt. Rotation rates are estimates;
+    // only the total RMS speed error comes from the manual.
+    double transportDelay() {
+        static constexpr double ratio[3] = { 1.0, 0.5, 0.25 };
+        const double v = ratio[speed];
+        const double hz[5]    = { 0.7, 7.0 * v, 11.0 * std::sqrt(v), 25.0, 1.9 * v + 0.2 }; // reel, capstan, idler, motor, belt
+        const double share[5] = { 0.45, 0.65, 0.40, 0.25, 0.38 };
+        double d = 0;
+        for (int k = 0; k < 5; ++k) {
+            phase[(size_t) k] += hz[k] / fs;
+            if (phase[(size_t) k] >= 1) phase[(size_t) k] -= 1;
+            // delay amplitude that gives this component's share of the RMS speed error
+            d += kWowRms[speed] * share[k] * std::sqrt(2.0) / (2 * kPi * hz[k]) * fs * std::sin(2 * kPi * phase[(size_t) k]);
+        }
+        const double a = 1.0 - std::exp(-2 * kPi * 3.0 / fs);
+        noise1 += a * (whiteNoise() - noise1);
+        noise2 += a * (noise1 - noise2);
+        d += noise2 * kWowRms[speed] * fs * 0.6;
+        const double lim = baseDelay - 2.0;
+        return std::clamp(d, -lim, lim);
+    }
+
+    double fs = 48000, vuA = 0, noise1 = 0, noise2 = 0, mod = 0;
+    int latency = 0, baseDelay = 0, speed = -1, tape = -1;
+    bool first = true;
+    std::uint32_t rng = 0x1234567u;
+    std::array<double, 5> phase{};
+    std::array<double, 2> vu{};
+    std::array<Channel, 2> ch;
+    Smoother gL, gR, gOut, mix, hiss, wow, monitor, drive;
+};
+
+} // namespace reel

@@ -1,0 +1,24 @@
+name: Build Mac plugin
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build --config Release -j 4
+      - run: ctest --test-dir build --output-on-failure
+      - name: Sign (ad-hoc) and package
+        run: |
+          mkdir out
+          cp -R build/Reel377_artefacts/Release/VST3/Reel377.vst3 out/
+          cp -R build/Reel377_artefacts/Release/AU/Reel377.component out/
+          codesign --force --deep -s - out/Reel377.vst3
+          codesign --force --deep -s - out/Reel377.component
+          ditto -c -k out Reel377-mac.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Reel377-mac
+          path: Reel377-mac.zip
