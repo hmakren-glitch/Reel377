@@ -5,7 +5,7 @@ namespace {
 constexpr int artW = 2106, artH = 1390;
 constexpr int ox = 234, oy = 30;                  // plate origin inside the mock-up
 const juce::Colour ink { 0xff121212 }, cream { 0xffe6e1d6 }, red { 0xffb3261c };
-const char* const paramIds[] = { "inL", "inR", "link", "speed", "tape", "monitor", "out", "mix", "hiss", "wow" };
+const char* const paramIds[] = { "inL", "inR", "link", "speed", "tape", "monitor", "out", "mix", "hiss", "wow", "bias", "sat", "outR", "outLink" };
 
 juce::Point<float> at(float x, float y) { return { x - ox, y - oy }; }
 juce::Rectangle<float> box(float cx, float cy, float w, float h) { return juce::Rectangle<float>(w, h).withCentre(at(cx, cy)); }
@@ -45,6 +45,16 @@ void DeckLook::drawRotarySlider(juce::Graphics& g, int x, int y, int w, int h, f
         return;
     }
     const float r = (float) s.getProperties()["cap"];       // knob body is artwork: draw the index only
+    if (s.getName() == "noise") {                            // except this one, which replaces a switch
+        g.setColour(juce::Colours::black.withAlpha(0.35f)); g.fillEllipse(c.x - r, c.y - r + 5, 2 * r + 5, 2 * r + 5);
+        g.setGradientFill({ juce::Colour(0xfff1efea), c.x - r, c.y - r, juce::Colour(0xff6e6b65), c.x + r, c.y + r, false });
+        g.fillEllipse(c.x - r, c.y - r, 2 * r, 2 * r);
+        g.setColour(cream);
+        for (int i = 0; i <= 6; ++i) {
+            const float t = a0 + (a1 - a0) * (float) i / 6.0f;
+            g.drawLine({ c.getPointOnCircumference(r + 10, t), c.getPointOnCircumference(r + 19, t) }, 2.5f);
+        }
+    }
     g.setColour(ink);
     g.drawLine({ c.getPointOnCircumference(r * 0.40f, a), c.getPointOnCircumference(r * 0.98f, a) }, r > 40 ? 7.0f : 5.5f);
     if (!s.isEnabled()) { g.setColour(juce::Colour(0x8a1e1e1e)); g.fillEllipse(c.x - r * 1.35f, c.y - r * 1.35f, r * 2.7f, r * 2.7f); }
@@ -91,10 +101,15 @@ Deck::Deck(Reel377Processor& p) : proc(p) {
     };
     inLAtt  = knob(inL,  501, 1071, 46, "inL", "Input Gain L");
     inRAtt  = knob(inR,  729, 1071, 46, "inR", "Input Gain R");
-    outLAtt = knob(outL, 1843, 1071, 46, "out", "Output Trim (L/R share one control)");
-    outRAtt = knob(outR, 2071, 1071, 46, "out", "Output Trim (L/R share one control)");
+    outLAtt = knob(outL, 1843, 1071, 46, "out", "Output Trim L");
+    outRAtt = knob(outR, 2071, 1071, 46, "outR", "Output Trim R");
     mixAtt  = knob(mix,  1288, 1280, 34, "mix", "Mix");
     wowAtt  = knob(wow,  2071, 1280, 34, "wow", "Wow & Flutter");
+    biasAtt = knob(bias,  505, 1280, 34, "bias", "Bias");
+    satAtt  = knob(saturation, 1844, 1280, 34, "sat", "Saturation / Drive");
+    noise.setName("noise");
+    noiseAtt = knob(noise, 1500, 1280, 32, "hiss", "Noise (Hiss) level");
+    for (auto* s : { &bias, &saturation }) s->setDoubleClickReturnValue(true, 0.0);
 
     setup(speed, 499, 825, 40, 110, "Tape Speed");
     speedAtt = std::make_unique<SA>(proc.state, "speed", speed);
@@ -114,11 +129,8 @@ Deck::Deck(Reel377Processor& p) : proc(p) {
     };
     toggle(tape, 731, "Tape Select");      tape.setClickingTogglesState(true);
     toggle(monitor, 1076, "Monitor");      monitor.setClickingTogglesState(true);
-    toggle(noise, 1500, "Noise (scroll to set level)");
     tapeAtt    = std::make_unique<BA>(proc.state, "tape", tape);
     monitorAtt = std::make_unique<BA>(proc.state, "monitor", monitor);
-    noise.onClick = [this] { toggleNoise(); };
-    noise.onWheel = [this](float dy) { setNormal("hiss", getNormal("hiss") + (dy > 0 ? 0.05f : -0.05f)); };
 
     auto hot = [this](Hotspot& b, float cx, float cy, float w, float h, const char* title) {
         addAndMakeVisible(b); b.setTitle(title); b.setBounds(box(cx, cy, w, h).toNearestInt());
@@ -126,19 +138,15 @@ Deck::Deck(Reel377Processor& p) : proc(p) {
     hot(prev, 1060, 82, 42, 40, "Previous preset");  prev.onClick = [this] { stepPreset(-1); };
     hot(next, 1516, 82, 42, 40, "Next preset");      next.onClick = [this] { stepPreset(1); };
     hot(ab, 1988, 82, 66, 42, "A/B compare");        ab.onClick = [this] { switchAB(); };
-    hot(bypass, 2084, 82, 102, 42, "Bypass");        bypass.onClick = [this] { toggleBypass(); };
+    hot(bypass, 2084, 82, 102, 42, "Bypass");        bypass.setClickingTogglesState(true);
+    bypassAtt = std::make_unique<BA>(proc.state, "bypass", bypass);
     hot(link, 2184, 82, 72, 42, "Link L/R");         link.setClickingTogglesState(true);
     linkAtt = std::make_unique<BA>(proc.state, "link", link);
     hot(reset, 617, 666, 46, 46, "Reset counter");   reset.onClick = [this] { counter = 0.0; repaint(); };
-    hot(bias, 505, 1280, 100, 100, "Bias");          bias.setTooltip("Bias: fixed in this version");
-    hot(saturation, 1844, 1280, 100, 100, "Saturation / Drive");
-    saturation.setTooltip("Saturation is driven by Input Gain in this version");
-    bias.setEnabled(false); saturation.setEnabled(false);
-    noise.setTooltip("Noise on/off. Mouse wheel sets the level");
+    hot(outLink, 1957, 1158, 92, 34, "Link output L/R"); outLink.setClickingTogglesState(true);
+    outLinkAtt = std::make_unique<BA>(proc.state, "outLink", outLink);
+    outLink.onClick = [this] { if (!outLink.getToggleState()) setNormal("outR", getNormal("out")); };  // no level jump
     transport.setTooltip("Reel animation only: does not change the sound");
-    outL.setTooltip("Output trim: one control for both channels");
-    outR.setTooltip("Output trim: one control for both channels");
-
     setSize(artW, artH);
     timerCallback();
     startTimerHz(30);
@@ -157,28 +165,7 @@ float Deck::prop(const juce::String& name, float fallback) const {
     return (float) (double) proc.state.state.getProperty(name, (double) fallback);
 }
 
-// Mix 0 % + Line Out 0 dB is the processor's latency-aligned dry path, i.e. a true bypass.
-void Deck::toggleBypass() {
-    if (prop("uiBypass", 0) > 0.5f) {
-        setProp("uiBypass", 0);
-        setNormal("mix", prop("uiBypassMix", 1.0f));
-        setNormal("out", prop("uiBypassOut", getNormal("out")));
-    } else {
-        setProp("uiBypassMix", getNormal("mix"));
-        setProp("uiBypassOut", getNormal("out"));
-        setProp("uiBypass", 1);
-        setNormal("mix", 0.0f);
-        setNormal("out", proc.state.getParameter("out")->convertTo0to1(0.0f));
-    }
-}
-
-void Deck::toggleNoise() {
-    if (getNormal("hiss") > 0.0f) { setProp("uiHiss", getNormal("hiss")); setNormal("hiss", 0.0f); }
-    else setNormal("hiss", prop("uiHiss", proc.state.getParameter("hiss")->getDefaultValue()));
-}
-
 void Deck::switchAB() {
-    if (prop("uiBypass", 0) > 0.5f) toggleBypass();
     const int from = (int) prop("uiAB", 0), to = 1 - from;
     for (auto* id : paramIds) setProp("uiAB" + juce::String(from) + id, getNormal(id));
     setProp("uiAB", to);
@@ -188,14 +175,13 @@ void Deck::switchAB() {
 }
 
 void Deck::stepPreset(int delta) {
-    if (prop("uiBypass", 0) > 0.5f) toggleBypass();
     const int i = ((int) prop("uiPreset", 0) + delta + numPresets) % numPresets;
     const auto& pr = presets[i];
     setProp("uiPreset", i);
     auto set = [this](const char* id, float plain) { setNormal(id, proc.state.getParameter(id)->convertTo0to1(plain)); };
     set("link", 1); set("monitor", 1);
     set("inL", pr.in); set("inR", pr.in); set("speed", pr.speed); set("tape", pr.tape);
-    set("out", pr.out); set("mix", pr.mix); set("hiss", pr.hiss); set("wow", pr.wow);
+    set("outLink", 1); set("out", pr.out); set("bias", 0); set("sat", 0); set("mix", pr.mix); set("hiss", pr.hiss); set("wow", pr.wow);
     repaint();
 }
 
@@ -211,8 +197,8 @@ void Deck::timerCallback() {
 
     const bool linked = param("link") > 0.5f;
     if (inR.isEnabled() == linked) inR.setEnabled(!linked);
-    noise.setToggleState(param("hiss") > 0.0f, juce::dontSendNotification);
-    bypass.setToggleState(prop("uiBypass", 0) > 0.5f, juce::dontSendNotification);
+    const bool outsLinked = param("outLink") > 0.5f;
+    if (outR.isEnabled() == outsLinked) { outR.setEnabled(!outsLinked); repaint(box(1957, 1158, 100, 40).toNearestInt()); }
 
     if (step != 0.0f) for (float x : { 884.0f, 1691.0f }) repaint(box(x, 500, 560, 580).toNearestInt());
     for (float x : { 1078.0f, 1500.0f }) repaint(box(x, 1060, 340, 190).toNearestInt());
@@ -302,6 +288,10 @@ void Deck::paint(juce::Graphics& g) {
     for (float x : { 505.0f, 732.0f, 1843.0f, 2071.0f }) g.drawText("dB", box(x - 2, 1156, 50, 26), juce::Justification::centred);
     g.drawText("0%", box(2019, 1331, 60, 26), juce::Justification::centred);
     g.drawText("200%", box(2133, 1331, 72, 26), juce::Justification::centred);
+
+    const auto lk = box(1957, 1158, 88, 30);                  // output link
+    g.setColour(param("outLink") > 0.5f ? juce::Colour(0xff6b5a32) : juce::Colour(0xff2a2a2b)); g.fillRoundedRectangle(lk, 5.0f);
+    g.setColour(cream); g.setFont(font(20.0f)); g.drawText("LINK", lk, juce::Justification::centred);
 
     g.setColour(ink); g.setFont(font(24.0f, true));           // transport legend
     const char* names[] = { "STOP", "FWD", "REW", "FF" };

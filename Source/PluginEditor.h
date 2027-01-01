@@ -37,7 +37,6 @@ private:
     void setNormal(const char* id, float v);
     float prop(const juce::String& name, float fallback) const;
     void setProp(const juce::String& name, const juce::var& v) { proc.state.state.setProperty(name, v, nullptr); }
-    void toggleBypass();
     void toggleNoise();
     void switchAB();
     void stepPreset(int delta);
@@ -46,11 +45,11 @@ private:
     Reel377Processor& proc;
     DeckLook look;
     juce::Image plate, reelL, reelR;
-    juce::Slider inL, inR, outL, outR, mix, wow, speed, transport;
-    Toggle tape, monitor, noise;
-    Hotspot prev, next, ab, bypass, link, reset, bias, saturation;
-    std::unique_ptr<SA> inLAtt, inRAtt, outLAtt, outRAtt, mixAtt, wowAtt, speedAtt;
-    std::unique_ptr<BA> tapeAtt, monitorAtt, linkAtt;
+    juce::Slider inL, inR, outL, outR, mix, wow, speed, transport, bias, saturation, noise;
+    Toggle tape, monitor;
+    Hotspot prev, next, ab, bypass, link, outLink, reset;
+    std::unique_ptr<SA> inLAtt, inRAtt, outLAtt, outRAtt, mixAtt, wowAtt, speedAtt, biasAtt, satAtt, noiseAtt;
+    std::unique_ptr<BA> tapeAtt, monitorAtt, linkAtt, outLinkAtt, bypassAtt;
     float angleL = 0.0f, angleR = 0.0f, levelL = -60.0f, levelR = -60.0f;
     double counter = 377.0;
 };

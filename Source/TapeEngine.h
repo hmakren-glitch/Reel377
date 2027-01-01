@@ -22,6 +22,11 @@ struct Params {
     double mix = 1.0;     // 0..1
     double hiss = 0.5;    // 1.0 = service manual S/N
     double wow = 1.0;     // 1.0 = service manual wow & flutter limit
+    // Added in 0.2. Neutral values reproduce the 0.1 sound sample for sample.
+    double outGainR = 1.0; // linear; the caller copies outGain here when outputs are linked
+    double bias = 0.0;     // -1 under-bias .. 0 calibrated .. +1 over-bias
+    double sat = 0.0;      // 0..1 extra record-level saturation
+    bool bypass = false;   // latency-aligned input, untouched
 };
 
 struct Smoother {
@@ -55,6 +60,12 @@ struct Biquad {
     void peak(double fs, double f, double q, double dB) {
         const double w = 2 * kPi * f / fs, c = std::cos(w), al = std::sin(w) / (2 * q), A = std::pow(10.0, dB / 40);
         set(1 + al * A, -2 * c, 1 - al * A, 1 + al / A, -2 * c, 1 - al / A);
+    }
+    void highShelf(double fs, double f, double dB) {          // RBJ, S = 0.7; 0 dB is an exact identity
+        const double w = 2 * kPi * std::min(f, 0.45 * fs) / fs, c = std::cos(w), A = std::pow(10.0, dB / 40);
+        const double al = std::sin(w) / 2 * std::sqrt((A + 1 / A) * (1 / 0.7 - 1) + 2), k = 2 * std::sqrt(A) * al;
+        set(A * ((A + 1) + (A - 1) * c + k), -2 * A * ((A - 1) + (A + 1) * c), A * ((A + 1) + (A - 1) * c - k),
+            (A + 1) - (A - 1) * c + k, 2 * ((A - 1) - (A + 1) * c), (A + 1) - (A - 1) * c - k);
     }
     // (1 + sT1) / (1 + sT2), bilinear. inverse == true swaps zero and pole.
     void shelf(double fs, double t1, double t2, bool inverse) {
@@ -126,6 +137,9 @@ constexpr double kBumpDb[3]  = { 1.5, 1.1, 0.8 };              // assumption
 constexpr double kWowRms[3]  = { 0.0009, 0.0012, 0.0017 };     // manual: 0.09/0.12/0.17 %
 constexpr double kSnrDb[2]   = { 52, 55 };                     // manual
 constexpr double kDrive[2]   = { 3.0, 2.6 };                   // tuned for ~1.2 % THD at 0 VU
+// Bias and saturation behaviour: generic analogue-tape tendencies, not TC-377 measurements.
+constexpr double kBiasShelfHz[3] = { 6000, 4000, 2500 };       // slower tape: bias reaches lower
+constexpr double kBiasShelfDb = 3.5;                           // +/- treble at full under/over bias
 
 class Channel {
 public:
@@ -137,8 +151,13 @@ public:
     }
     void reset() {
         os.reset(); dry.reset(); line.reset();
-        for (auto* f : { &pre, &de, &lp, &hp, &bump, &dc }) f->reset();
-        prevX = 0;
+        for (auto* f : { &pre, &de, &lp, &hp, &bump, &dc, &biasEq }) f->reset();
+        prevX = 0; low = env = 0;
+    }
+    void setBiasEq(double fsOs, int speed, double bias) {
+        biasEq.highShelf(fsOs, kBiasShelfHz[speed], -kBiasShelfDb * bias);
+        split = 1.0 - std::exp(-2 * kPi * 5000.0 / fsOs);
+        release = 1.0 - std::exp(-1.0 / (0.008 * fsOs));
     }
     void setVoicing(double fsOs, int speed, int tape) {
         const double tau = kEqTau[speed], t2 = tau / (tape ? 3.5 : 4.0);
@@ -154,7 +173,7 @@ public:
         return (std::tanh(a * x + b) - t) / (a * (1 - t * t));   // unity small-signal gain
     }
     // Returns the signal on the record/playback path, OS latency included.
-    double tapeSample(double x, double drive, double tapeMix) {
+    double tapeSample(double x, double drive, double tapeMix, double bias, double sat) {
         double up[kOS];
         os.upsample(x, up);
         for (double& s : up) {
@@ -162,16 +181,29 @@ public:
             double r = pre.process(preamp);
             const double slope = (r - prevX) * 20.0;             // crude hysteresis: lag by direction
             prevX = r;
-            r -= 0.006 * std::tanh(slope) * std::min(1.0, std::abs(r) * 8.0);
-            double y = de.process(shape(r, drive, 0.03));
+            r -= 0.006 * (1.0 + 4.0 * sat) * std::tanh(slope) * std::min(1.0, std::abs(r) * 8.0);
+            const double under = std::max(0.0, -bias), over = std::max(0.0, bias);
+            if (under > 0) {                                  // crossover-like kink: odd harmonics
+                const double d = 0.07 * under, knee = 0.012;
+                r = (r - d * knee * std::tanh(r / knee)) / (1.0 - 0.5 * d);
+            }
+            const double dr = drive * (1.0 + 2.0 * sat) * (1.0 + 0.5 * under - 0.3 * over); // saturation point
+            const double asym = std::max(0.0, 0.03 + 0.05 * bias);               // even harmonics
+            double y = de.process(shape(r, dr, asym));
             y = lp.process(hp.process(bump.process(y)));
+            y = biasEq.process(y);
+            low += split * (y - low);                         // level-dependent treble loss
+            const double hf = y - low;
+            env += (std::abs(hf) > env ? 0.25 : release) * (std::abs(hf) - env);
+            const double k = 4.0 * sat + 3.0 * over;
+            y -= hf * (1.0 - 1.0 / (1.0 + k * env));
             s = dc.process(preamp + tapeMix * (y - preamp));
         }
         return os.downsample(up);
     }
     Oversampler os; Delay dry, line;
-    Biquad pre, de, lp, hp, bump, dc;
-    double prevX = 0;
+    Biquad pre, de, lp, hp, bump, dc, biasEq;
+    double prevX = 0, low = 0, env = 0, split = 0, release = 0;
 };
 
 class Engine {
@@ -181,7 +213,8 @@ public:
         baseDelay = (int) std::lround(0.004 * fs);              // room for wow & flutter
         latency = kOsLatency + baseDelay;
         for (auto& c : ch) c.prepare(fs, latency);
-        for (auto* s : { &gL, &gR, &gOut, &mix, &hiss, &wow, &monitor, &drive }) s->prepare(fs, 0.02);
+        for (auto* s : smoothers()) s->prepare(fs, 0.02);
+        bypassStep = 1.0 / (0.01 * fs);
         vuA = 1.0 - std::exp(-1.0 / (0.065 * fs));              // ~300 ms to 99 %
         speed = tape = -1;
         first = true;
@@ -190,21 +223,26 @@ public:
     void reset() {
         for (auto& c : ch) c.reset();
         phase.fill(0); noise1 = noise2 = mod = 0; vu = { 0, 0 }; rng = 0x1234567u;
+        control = 0; eqBias = 99; first = true;
     }
     int getLatency() const { return latency; }
     float vuDb(int c) const { return (float) (20 * std::log10(std::max(1e-6, vu[(size_t) c] / (kRefPeak * 2 / kPi)))); }
 
     void setParams(const Params& p) {
         gL.target = p.inGainL; gR.target = p.inGainR; gOut.target = p.outGain;
+        gOutR.target = p.outGainR; bias.target = p.bias; sat.target = p.sat;
+        bypassTarget = p.bypass ? 1.0 : 0.0;
         mix.target = p.mix; hiss.target = p.hiss; wow.target = p.wow;
         monitor.target = p.tapeMonitor ? 1.0 : 0.0;
         drive.target = kDrive[p.tape];
         if (p.speed != speed || p.tape != tape) {
             speed = p.speed; tape = p.tape;
             for (auto& c : ch) c.setVoicing(fs * kOS, speed, tape);
+            eqBias = 99;                                    // retune the bias shelf
         }
         if (first) {
-            for (auto* s : { &gL, &gR, &gOut, &mix, &hiss, &wow, &monitor, &drive }) s->snap(s->target);
+            for (auto* s : smoothers()) s->snap(s->target);
+            bypassMix = bypassTarget;
             first = false;
         }
     }
@@ -213,7 +251,19 @@ public:
     void process(Sample* left, Sample* right, int n) {
         for (int i = 0; i < n; ++i) {
             const double g[2] = { gL.next(), gR.next() };
-            const double out = gOut.next(), m = mix.next(), h = hiss.next(), w = wow.next();
+            const double out[2] = { gOut.next(), gOutR.next() };
+            const double bs = bias.next(), st = sat.next();
+            if (bypassMix < bypassTarget) bypassMix = std::min(bypassTarget, bypassMix + bypassStep);
+            if (bypassMix > bypassTarget) bypassMix = std::max(bypassTarget, bypassMix - bypassStep);
+            if (control-- <= 0) {                             // control rate: retune only on change
+                control = 31;
+                if (std::abs(bs - eqBias) > 1e-4 || (bias.target == 0 && eqBias != 0 && std::abs(bs) < 1e-4)) {
+                    eqBias = std::abs(bs) < 1e-4 ? 0.0 : bs;
+                    for (auto& c : ch) c.setBiasEq(fs * kOS, speed, eqBias);
+                }
+            }
+            const double biasNow = std::abs(bs) < 1e-4 ? 0.0 : bs;
+            const double m = mix.next(), h = hiss.next(), w = wow.next();
             const double mon = monitor.next(), drv = drive.next();
             // slew limit avoids clicks when the speed selector is switched
             mod += std::clamp(transportDelay() * w * mon - mod, -0.01, 0.01); // samples, shared: one tape
@@ -224,18 +274,20 @@ public:
                 double in = io[c][i];
                 if (!std::isfinite(in)) in = 0;
                 chn.dry.push(in);
-                double y = chn.tapeSample(in * g[c], drv, mon);
+                double y = chn.tapeSample(in * g[c], drv, mon, biasNow, st < 1e-4 ? 0.0 : st);
                 y += mon * h * whiteNoise() * kRefPeak * 0.7071 * std::pow(10.0, -kSnrDb[tape] / 20) * 1.732;
                 chn.line.push(y);
                 y = chn.line.read(std::max(1.0, baseDelay + mod));
                 vu[(size_t) c] += vuA * (std::abs(y) - vu[(size_t) c]);
                 const double d = chn.dry.at(latency);
-                io[c][i] = (Sample) ((d + m * (y - d)) * out);
+                const double processed = (d + m * (y - d)) * out[c];
+                io[c][i] = (Sample) (bypassMix <= 0 ? processed : bypassMix >= 1 ? d : processed + bypassMix * (d - processed));
             }
         }
     }
 
 private:
+    std::array<Smoother*, 11> smoothers() { return { &gL, &gR, &gOut, &gOutR, &mix, &hiss, &wow, &monitor, &drive, &bias, &sat }; }
     double whiteNoise() {
         rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
         return (double) rng / 2147483648.0 - 1.0;
@@ -270,7 +322,9 @@ private:
     std::array<double, 5> phase{};
     std::array<double, 2> vu{};
     std::array<Channel, 2> ch;
-    Smoother gL, gR, gOut, mix, hiss, wow, monitor, drive;
+    Smoother gL, gR, gOut, gOutR, mix, hiss, wow, monitor, drive, bias, sat;
+    double bypassMix = 0, bypassTarget = 0, bypassStep = 0, eqBias = 99;
+    int control = 0;
 };
 
 } // namespace reel

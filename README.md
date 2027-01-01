@@ -30,6 +30,9 @@ Source/PluginEditor.*        ממשק ו-VU
 Tests/test_dsp.cpp           בדיקות אוטומטיות
 ```
 
+## גרסה 0.2
+Bias, Saturation, יציאות L/R ו-True Bypass. פרטים, מקורות ובדיקות: `DSP_REPORT.md`.
+
 ## שרשרת
 Input > Preamp עדין > EQ הקלטה > רוויה והיסטרזיס מקורב > EQ השמעה > Head Bump ורוחב פס > (4x)
 > Hiss > Wow/Flutter > Mix > Line Out. ה-VU נמדד לפני Line Out. ‏0 VU = ‎-18 dBFS.

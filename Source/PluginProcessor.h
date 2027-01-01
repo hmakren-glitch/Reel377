@@ -11,6 +11,8 @@ public:
     bool isBusesLayoutSupported(const BusesLayout&) const override;
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
+    juce::AudioProcessorParameter* getBypassParameter() const override { return state.getParameter("bypass"); }
+
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
     const juce::String getName() const override { return "Reel377"; }
@@ -32,5 +34,5 @@ private:
     static juce::AudioProcessorValueTreeState::ParameterLayout layout();
     reel::Params readParams() const;
     reel::Engine engine;
-    std::array<std::atomic<float>*, 10> raw {};   // cached: no String allocation on the audio thread
+    std::array<std::atomic<float>*, 15> raw {};   // cached: no String allocation on the audio thread
 };

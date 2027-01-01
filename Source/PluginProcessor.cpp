@@ -21,6 +21,17 @@ APVTS::ParameterLayout Reel377Processor::layout() {
     gain("mix", "Mix", 0, 100, 100, "%");
     gain("hiss", "Hiss", 0, 200, 50, "%");
     gain("wow", "Wow & Flutter", 0, 200, 100, "%");
+    // Added in 0.2, appended so existing automation keeps its order. Defaults are neutral.
+    auto added = [](const char* s) { return juce::ParameterID { s, 2 }; };
+    auto knob = [&](const char* i, const char* n, float lo, float hi, const char* unit) {
+        l.add(std::make_unique<F>(added(i), n, juce::NormalisableRange<float>(lo, hi, 0.1f), 0.0f,
+                                  juce::AudioParameterFloatAttributes().withLabel(unit)));
+    };
+    knob("bias", "Bias", -100, 100, "%");
+    knob("sat", "Saturation", 0, 100, "%");
+    knob("outR", "Line Out R", -24, 12, "dB");
+    l.add(std::make_unique<B>(added("outLink"), "Link Outputs", true));
+    l.add(std::make_unique<B>(added("bypass"), "Bypass", false));
     return l;
 }
 
@@ -28,7 +39,8 @@ Reel377Processor::Reel377Processor()
     : AudioProcessor(BusesProperties().withInput("Input", juce::AudioChannelSet::stereo(), true)
                                       .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
       state(*this, nullptr, "Reel377", layout()) {
-    const char* ids[] = { "inL", "inR", "link", "speed", "tape", "monitor", "out", "mix", "hiss", "wow" };
+    const char* ids[] = { "inL", "inR", "link", "speed", "tape", "monitor", "out", "mix", "hiss", "wow",
+                          "bias", "sat", "outR", "outLink", "bypass" };
     for (size_t i = 0; i < std::size(ids); ++i) raw[i] = state.getRawParameterValue(ids[i]);
 }
 
@@ -44,6 +56,10 @@ reel::Params Reel377Processor::readParams() const {
     p.mix = v(7) / 100.0;
     p.hiss = v(8) / 100.0;
     p.wow = v(9) / 100.0;
+    p.bias = v(10) / 100.0;
+    p.sat = v(11) / 100.0;
+    p.outGainR = v(13) > 0.5 ? p.outGain : juce::Decibels::decibelsToGain(v(12));
+    p.bypass = v(14) > 0.5;
     return p;
 }
 
@@ -75,7 +91,20 @@ void Reel377Processor::getStateInformation(juce::MemoryBlock& data) {
 
 void Reel377Processor::setStateInformation(const void* data, int size) {
     if (auto xml = getXmlFromBinary(data, size))
-        if (xml->hasTagName(state.state.getType())) state.replaceState(juce::ValueTree::fromXml(*xml));
+        if (xml->hasTagName(state.state.getType())) {
+            auto tree = juce::ValueTree::fromXml(*xml);
+            // The first redesign faked Bypass with Mix 0 / Out 0: turn that into the real switch.
+            const bool faked = (int) tree.getProperty("uiBypass", 0) == 1;
+            const float mixWas = (float) (double) tree.getProperty("uiBypassMix", 1.0);
+            const float outWas = (float) (double) tree.getProperty("uiBypassOut", 0.0);
+            if (faked) tree.setProperty("uiBypass", 0, nullptr);
+            state.replaceState(tree);
+            if (faked) {
+                state.getParameter("mix")->setValueNotifyingHost(mixWas);
+                state.getParameter("out")->setValueNotifyingHost(outWas);
+                state.getParameter("bypass")->setValueNotifyingHost(1.0f);
+            }
+        }
 }
 
 juce::AudioProcessorEditor* Reel377Processor::createEditor() { return new Reel377Editor(*this); }

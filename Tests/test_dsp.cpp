@@ -108,6 +108,117 @@ int main() {
         std::printf("  %.1f %% of one core (this Linux box, 48k stereo)\n", sec / 10.0 * 100);
         check(finite, "no NaN/blow-up while switching");
     }
+    auto thdAt = [&](Params p, double amp, double* h2, double* h3) {
+        auto y = run(p, fs, 1000, amp, 2 * N);
+        const double f0 = tone(y, fs, 1000, N);
+        double h = 0; for (int k = 2; k <= 8; ++k) h += std::pow(tone(y, fs, 1000.0 * k, N), 2);
+        if (h2) *h2 = db(tone(y, fs, 2000, N) / f0);
+        if (h3) *h3 = db(tone(y, fs, 3000, N) / f0);
+        return 100 * std::sqrt(h) / f0;
+    };
+
+    std::printf("Bias (-100 / 0 / +100) at 0 VU\n");
+    {
+        double thd[3], h2[3], h3[3], hf[3]; int i = 0;
+        for (double b : { -1.0, 0.0, 1.0 }) {
+            Params p = clean; p.bias = b;
+            thd[i] = thdAt(p, kRefPeak, &h2[i], &h3[i]);
+            hf[i] = db(tone(run(p, fs, 10000, kRefPeak * 0.1, 2 * N), fs, 10000, N) / tone(run(p, fs, 1000, kRefPeak * 0.1, 2 * N), fs, 1000, N));
+            std::printf("  bias %+4.0f: THD %.2f %%  H2 %.1f dB  H3 %.1f dB  10 kHz %.2f dB\n", 100 * b, thd[i], h2[i], h3[i], hf[i]);
+            ++i;
+        }
+        check(hf[0] > hf[1] + 1.5 && hf[2] < hf[1] - 1.5, "under-bias brighter, over-bias darker");
+        check(thd[0] > thd[1] && h3[0] > h3[1], "under-bias adds odd-order distortion");
+        check(h2[2] - h3[2] > h2[1] - h3[1], "over-bias leans even");
+    }
+
+    std::printf("Saturation 0 / 50 / 100\n");
+    {
+        double last = 0, comp[3]; bool rising = true; int i = 0;
+        for (double s : { 0.0, 0.5, 1.0 }) {
+            Params p = clean; p.sat = s;
+            const double thd = thdAt(p, kRefPeak, nullptr, nullptr);
+            comp[i] = db(tone(run(p, fs, 1000, kRefPeak * 4, 2 * N), fs, 1000, N) / (4 * kRefPeak));
+            std::printf("  sat %3.0f: THD %.2f %%, gain at +12 VU %.2f dB\n", 100 * s, thd, comp[i]);
+            rising = rising && thd > last; last = thd; ++i;
+        }
+        check(rising && comp[2] < comp[0] - 2, "more saturation: more THD and more compression");
+    }
+
+    std::printf("Aliasing at extreme settings (7 kHz, +12 VU, sat 100, bias -100 / +100)\n");
+    for (double b : { -1.0, 1.0 }) {
+        Params p = clean; p.inGainL = p.inGainR = 4.0; p.sat = 1; p.bias = b;
+        auto y = run(p, fs, 7000, kRefPeak, 2 * N);
+        const double f0 = tone(y, fs, 7000, N); double worst = -300;
+        for (double f : { 13000.0, 1000.0, 6000.0, 8000.0, 15000.0 }) worst = std::max(worst, db(tone(y, fs, f, N) / f0));
+        std::printf("  bias %+4.0f: worst alias %.1f dBc\n", 100 * b, worst);
+        check(worst < -50, "aliases below -50 dBc");
+    }
+
+    auto block = [](Engine& e, std::vector<double>& l, std::vector<double>& r, int from, int n) { e.process(l.data() + from, r.data() + from, n); };
+
+    std::printf("True bypass\n");
+    {
+        Engine e; e.prepare(fs); Params p; p.bypass = true; p.outGain = p.outGainR = 0.5; p.sat = 1; p.inGainL = 4; e.setParams(p);
+        std::vector<double> l(8192), r(8192);
+        for (int i = 0; i < 8192; ++i) { l[(size_t) i] = std::sin(0.05 * i) * 0.7; r[(size_t) i] = std::cos(0.031 * i) * 0.3; }
+        auto il = l, ir = r; block(e, l, r, 0, 8192);
+        bool exact = true; const int d = e.getLatency();
+        for (int i = d; i < 8192; ++i) exact = exact && l[(size_t) i] == il[(size_t) (i - d)] && r[(size_t) i] == ir[(size_t) (i - d)];
+        check(exact, "bit-exact delayed input, ignores trims and drive");
+    }
+
+    std::printf("Independent outputs and stereo phase\n");
+    {
+        Engine e; e.prepare(fs); Params p = clean; p.wow = 1; p.outGain = 1.0; p.outGainR = 0.5; e.setParams(p);
+        std::vector<double> l(N), r(N);
+        for (int i = 0; i < N; ++i) l[(size_t) i] = r[(size_t) i] = kRefPeak * std::sin(2 * kPi * 1000 * i / fs);
+        block(e, l, r, 0, N);
+        double worst = 0; for (int i = 4000; i < N; ++i) worst = std::max(worst, std::abs(r[(size_t) i] - 0.5 * l[(size_t) i]));
+        check(worst < 1e-9, "R trim independent, channels stay in phase");
+    }
+
+    std::printf("DC offset (worst-case settings)\n");
+    for (double b : { -1.0, 1.0 }) {
+        Params p = clean; p.sat = 1; p.bias = b; p.inGainL = p.inGainR = 8;
+        auto y = run(p, fs, 1000, kRefPeak, 2 * N); double m = 0;
+        for (int i = N; i < 2 * N; ++i) m += y[(size_t) i];
+        m /= N; std::printf("  bias %+4.0f: %.6f\n", 100 * b, m);
+        check(std::abs(m) < 0.002, "DC removed");
+    }
+
+    std::printf("Impulse and sweep, all speeds/tapes, extremes\n");
+    {
+        bool ok = true;
+        for (int s = 0; s < 3; ++s) for (int t = 0; t < 2; ++t) for (double b : { -1.0, 1.0 }) for (double sr : { 44100.0, 96000.0, 192000.0 }) {
+            Engine e; e.prepare(sr); Params p; p.speed = s; p.tape = t; p.bias = b; p.sat = 1; e.setParams(p);
+            std::vector<double> l(8192, 0), r(8192, 0); l[10] = r[10] = 1.0;
+            double ph = 0; for (int i = 4096; i < 8192; ++i) { ph += 2 * kPi * (20 + (i - 4096) / 4096.0 * 19000) / sr; l[(size_t) i] = r[(size_t) i] = std::sin(ph); }
+            l[100] = std::nan(""); r[101] = INFINITY;
+            block(e, l, r, 0, 8192);
+            for (int i = 0; i < 8192; ++i) ok = ok && std::isfinite(l[(size_t) i]) && std::isfinite(r[(size_t) i]) && std::abs(l[(size_t) i]) < 8;
+        }
+        check(ok, "no NaN/Inf, bounded (also with NaN/Inf at the input)");
+    }
+
+    std::printf("Automation smoothness (jumps every 100 ms on a 200 Hz tone)\n");
+    {
+        auto maxStep = [&](bool automate) {
+            Engine e; e.prepare(fs); Params p = clean; e.setParams(p);
+            std::vector<double> l(N), r(N);
+            for (int i = 0; i < N; ++i) l[(size_t) i] = r[(size_t) i] = kRefPeak * std::sin(2 * kPi * 200 * i / fs);
+            for (int i = 0; i < N; i += 480) {
+                if (automate && i % 4800 == 0) { const int k = i / 4800; p.bias = k % 2 ? 1 : -1; p.sat = k % 3 / 2.0; p.bypass = k % 4 == 3; p.outGainR = k % 2 ? 0.7 : 1.0; e.setParams(p); }
+                block(e, l, r, i, 480);
+            }
+            double m = 0; for (int i = 2000; i < N; ++i) m = std::max(m, std::abs(r[(size_t) i] - r[(size_t) i - 1]));
+            return m;
+        };
+        const double still = maxStep(false), moving = maxStep(true);
+        std::printf("  largest sample step: static %.5f, automated %.5f\n", still, moving);
+        check(moving < 2.0 * still, "no clicks");
+    }
+
     std::printf("%s\n", fails ? "SOME TESTS FAILED" : "ALL TESTS PASSED");
     return fails != 0;
 }
