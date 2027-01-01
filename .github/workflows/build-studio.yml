@@ -1,0 +1,35 @@
+name: Build Reel377 Studio (Windows)
+on:
+  push:
+    paths: ['studio/**', '.github/workflows/build-studio.yml']
+  workflow_dispatch:
+jobs:
+  studio-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S studio -B build -A x64 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+      - run: cmake --build build --config Release -j 4
+      - run: ctest --test-dir build -C Release --output-on-failure
+      - name: Validate and package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory out/VST3, out/Standalone | Out-Null
+          $a = 'build/Reel377Studio_artefacts/Release'
+          Copy-Item -Recurse "$a/VST3/Reel377Studio.vst3" out/VST3/
+          Copy-Item "$a/Standalone/Reel377Studio.exe" out/Standalone/
+          $app = Start-Process out/Standalone/Reel377Studio.exe -PassThru
+          Start-Sleep 8
+          if ($app.HasExited) { Write-Output "::error::standalone exited $($app.ExitCode)"; exit 1 }
+          Write-Output "::notice title=standalone::started and stayed running"
+          Stop-Process -Id $app.Id
+          Invoke-WebRequest https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Windows.zip -OutFile pv.zip
+          Expand-Archive pv.zip pv
+          $p = Start-Process pv/pluginval.exe -ArgumentList '--strictness-level 5 --validate out/VST3/Reel377Studio.vst3' -Wait -PassThru -RedirectStandardOutput pv.log
+          $tail = (Get-Content pv.log -Tail 6) -join '%0A'
+          Write-Output "::notice title=pluginval::exit $($p.ExitCode)%0A$tail"
+          if ($p.ExitCode -ne 0) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Reel377Studio-windows
+          path: out
