@@ -12,11 +12,11 @@ jobs:
       - run: ctest --test-dir build --output-on-failure
       - name: Sign (ad-hoc) and package
         run: |
-          mkdir out
-          cp -R build/Reel377_artefacts/Release/VST3/Reel377.vst3 out/
-          cp -R build/Reel377_artefacts/Release/AU/Reel377.component out/
-          codesign --force --deep -s - out/Reel377.vst3
-          codesign --force --deep -s - out/Reel377.component
+          mkdir -p out/VST3 out/AU out/Standalone
+          cp -R build/Reel377_artefacts/Release/VST3/Reel377.vst3 out/VST3/
+          cp -R build/Reel377_artefacts/Release/AU/Reel377.component out/AU/
+          cp -R build/Reel377_artefacts/Release/Standalone/Reel377.app out/Standalone/
+          for b in out/VST3/Reel377.vst3 out/AU/Reel377.component out/Standalone/Reel377.app; do codesign --force --deep -s - "$b"; done
           ditto -c -k out Reel377-mac.zip
       - name: Diagnose the built plugin
         run: |
@@ -29,12 +29,14 @@ jobs:
           ditto -x -k Reel377-mac.zip /tmp/t
           {
             ls /tmp/t
-            for b in /tmp/t/Reel377.vst3 /tmp/t/Reel377.component; do
+            for b in /tmp/t/VST3/Reel377.vst3 /tmp/t/AU/Reel377.component; do
               echo "== $b"; lipo -archs "$b/Contents/MacOS/Reel377"
               otool -l "$b/Contents/MacOS/Reel377" | grep -m2 minos
               codesign --verify --deep --strict "$b" && echo "signature OK"
               ditto "$b" ~/Library/Audio/Plug-Ins/$([[ $b == *.vst3 ]] && echo VST3 || echo Components)/$(basename "$b")
             done
+            /tmp/t/Standalone/Reel377.app/Contents/MacOS/Reel377 & app=$!
+            sleep 8; kill -0 $app && echo "standalone started OK"; kill $app
           } > /tmp/bundle.log 2>&1
           note bundle /tmp/bundle.log
           killall -9 AudioComponentRegistrar; sleep 5
@@ -60,11 +62,17 @@ jobs:
       - name: Validate and package
         shell: pwsh
         run: |
-          mkdir out
-          Copy-Item -Recurse build/Reel377_artefacts/Release/VST3/Reel377.vst3 out/
+          New-Item -ItemType Directory out/VST3, out/Standalone | Out-Null
+          Copy-Item -Recurse build/Reel377_artefacts/Release/VST3/Reel377.vst3 out/VST3/
+          Copy-Item build/Reel377_artefacts/Release/Standalone/Reel377.exe out/Standalone/
+          $app = Start-Process out/Standalone/Reel377.exe -PassThru
+          Start-Sleep 8
+          if ($app.HasExited) { Write-Output "::error::standalone exited $($app.ExitCode)"; exit 1 }
+          Write-Output "::notice title=standalone-windows::started and stayed running"
+          Stop-Process -Id $app.Id
           Invoke-WebRequest https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Windows.zip -OutFile pv.zip
           Expand-Archive pv.zip pv
-          $p = Start-Process pv/pluginval.exe -ArgumentList '--strictness-level 5 --validate out/Reel377.vst3' -Wait -PassThru -RedirectStandardOutput pv.log
+          $p = Start-Process pv/pluginval.exe -ArgumentList '--strictness-level 5 --validate out/VST3/Reel377.vst3' -Wait -PassThru -RedirectStandardOutput pv.log
           $tail = (Get-Content pv.log -Tail 6) -join '%0A'
           Write-Output "::notice title=pluginval-windows::exit $($p.ExitCode)%0A$tail"
           if ($p.ExitCode -ne 0) { exit 1 }
