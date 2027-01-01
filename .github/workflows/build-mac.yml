@@ -64,7 +64,7 @@ jobs:
           Copy-Item -Recurse build/Reel377_artefacts/Release/VST3/Reel377.vst3 out/
           Invoke-WebRequest https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Windows.zip -OutFile pv.zip
           Expand-Archive pv.zip pv
-          $p = Start-Process pv/pluginval.exe -ArgumentList '--strictness-level 5 --skip-gui-tests --validate out/Reel377.vst3' -Wait -PassThru -RedirectStandardOutput pv.log
+          $p = Start-Process pv/pluginval.exe -ArgumentList '--strictness-level 5 --validate out/Reel377.vst3' -Wait -PassThru -RedirectStandardOutput pv.log
           $tail = (Get-Content pv.log -Tail 6) -join '%0A'
           Write-Output "::notice title=pluginval-windows::exit $($p.ExitCode)%0A$tail"
           if ($p.ExitCode -ne 0) { exit 1 }

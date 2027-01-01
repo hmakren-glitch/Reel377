@@ -2,22 +2,21 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "PluginProcessor.h"
 
-// All coordinates in the editor are in "artwork space" (1931 x 1285); the whole face is then scaled.
+// UI layer only. All coordinates are mock-up pixels; the whole face is scaled to the window.
 struct DeckLook : juce::LookAndFeel_V4 {
     DeckLook();
     void drawRotarySlider(juce::Graphics&, int, int, int, int, float pos, float a0, float a1, juce::Slider&) override;
-    juce::Font getSliderPopupFont(juce::Slider&) override { return juce::Font(juce::FontOptions(26.0f)); }
+    juce::Font getSliderPopupFont(juce::Slider&) override { return juce::Font(juce::FontOptions(30.0f)); }
 };
 
-// Chrome toggle. horizontal: off = left, on = right. vertical: off = up, on = down.
-struct Toggle : juce::Button {
-    explicit Toggle(bool isHorizontal) : juce::Button({}), horizontal(isHorizontal) { setClickingTogglesState(true); }
+struct Toggle : juce::Button {                 // chrome lever: off = left, on = right
+    Toggle() : juce::Button({}) {}
     void paintButton(juce::Graphics&, bool, bool) override;
-    const bool horizontal;
+    std::function<void(float)> onWheel;
+    void mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails& w) override { if (onWheel) onWheel(w.deltaY); }
 };
 
-// Invisible hit area over artwork; draws a highlight while latched or pressed.
-struct Hotspot : juce::Button {
+struct Hotspot : juce::Button {                // hit area over the artwork
     Hotspot() : juce::Button({}) {}
     void paintButton(juce::Graphics&, bool over, bool down) override;
 };
@@ -30,21 +29,30 @@ public:
 private:
     using SA = juce::AudioProcessorValueTreeState::SliderAttachment;
     using BA = juce::AudioProcessorValueTreeState::ButtonAttachment;
+    enum Transport { stop, forward, rewind, fastForward };
+
     void timerCallback() override;
     float param(const char* id) const { return proc.state.getRawParameterValue(id)->load(); }
-    void paintReel(juce::Graphics&, juce::Point<float>, const juce::Image& hub, float angle);
+    float getNormal(const char* id) const { return proc.state.getParameter(id)->getValue(); }
+    void setNormal(const char* id, float v);
+    float prop(const juce::String& name, float fallback) const;
+    void setProp(const juce::String& name, const juce::var& v) { proc.state.state.setProperty(name, v, nullptr); }
+    void toggleBypass();
+    void toggleNoise();
+    void switchAB();
+    void stepPreset(int delta);
     void paintMeter(juce::Graphics&, juce::Rectangle<float>, float db);
 
     Reel377Processor& proc;
     DeckLook look;
-    juce::Image plate, hubL, hubR;
-    juce::Slider inL, inR, out, mix, hiss, wow, speed;
-    Toggle monitor { true }, tape { false };
-    Hotspot link, reset;
-    std::unique_ptr<SA> inLAtt, inRAtt, outAtt, mixAtt, hissAtt, wowAtt, speedAtt;
-    std::unique_ptr<BA> monitorAtt, tapeAtt, linkAtt;
-    float angleL = 0, angleR = 0, levelL = -60, levelR = -60;
-    double counter = 377;
+    juce::Image plate, reelL, reelR;
+    juce::Slider inL, inR, outL, outR, mix, wow, speed, transport;
+    Toggle tape, monitor, noise;
+    Hotspot prev, next, ab, bypass, link, reset, bias, saturation;
+    std::unique_ptr<SA> inLAtt, inRAtt, outLAtt, outRAtt, mixAtt, wowAtt, speedAtt;
+    std::unique_ptr<BA> tapeAtt, monitorAtt, linkAtt;
+    float angleL = 0.0f, angleR = 0.0f, levelL = -60.0f, levelR = -60.0f;
+    double counter = 377.0;
 };
 
 class Reel377Editor final : public juce::AudioProcessorEditor {
@@ -53,4 +61,5 @@ public:
     void resized() override;
 private:
     Deck deck;
+    juce::TooltipWindow tips { this, 500 };
 };

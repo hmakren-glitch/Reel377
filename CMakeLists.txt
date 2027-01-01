@@ -24,7 +24,7 @@ juce_add_plugin(Reel377
     IS_SYNTH FALSE
     COPY_PLUGIN_AFTER_BUILD TRUE)
 
-juce_add_binary_data(Reel377Art SOURCES Assets/plate.jpg Assets/hub_l.png Assets/hub_r.png)
+juce_add_binary_data(Reel377Art SOURCES Assets/plate.jpg Assets/reel_l.png Assets/reel_r.png)
 set_target_properties(Reel377Art PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 target_sources(Reel377 PRIVATE Source/PluginProcessor.cpp Source/PluginEditor.cpp)

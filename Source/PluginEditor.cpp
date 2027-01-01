@@ -2,13 +2,25 @@
 #include "BinaryData.h"
 
 namespace {
-constexpr int artW = 1931, artH = 1285;
-constexpr int ox = 322, oy = 85;               // artwork origin inside the reference mock-up
-const juce::Colour ink { 0xff141414 }, cream { 0xffdedbd4 };
+constexpr int artW = 2106, artH = 1390;
+constexpr int ox = 234, oy = 30;                  // plate origin inside the mock-up
+const juce::Colour ink { 0xff121212 }, cream { 0xffe6e1d6 }, red { 0xffb3261c };
+const char* const paramIds[] = { "inL", "inR", "link", "speed", "tape", "monitor", "out", "mix", "hiss", "wow" };
 
-juce::Point<float> at(float x, float y) { return { x - ox, y - oy }; }   // mock-up -> artwork
+juce::Point<float> at(float x, float y) { return { x - ox, y - oy }; }
 juce::Rectangle<float> box(float cx, float cy, float w, float h) { return juce::Rectangle<float>(w, h).withCentre(at(cx, cy)); }
 juce::Font font(float h, bool bold = false) { return juce::Font(juce::FontOptions(h, bold ? juce::Font::bold : juce::Font::plain)); }
+float rad(float deg) { return juce::degreesToRadians(deg); }
+
+// UI-side presets: they only move existing parameters (plain units).
+struct Preset { const char* name; float in, speed, tape, out, mix, hiss, wow; };
+const Preset presets[] = {
+    { "Default Master Tape",  0.0f, 0, 0,  0.0f, 100,  50, 100 },
+    { "Warm 3.75",            6.0f, 1, 0, -4.0f, 100,  50, 100 },
+    { "Lo-Fi 1.875",          6.0f, 2, 0, -3.0f, 100, 100, 160 },
+    { "Special Tape Clean",  -3.0f, 0, 1,  3.0f, 100,  25,  50 },
+};
+constexpr int numPresets = (int) (sizeof(presets) / sizeof(presets[0]));
 }
 
 DeckLook::DeckLook() {
@@ -20,89 +32,112 @@ DeckLook::DeckLook() {
 void DeckLook::drawRotarySlider(juce::Graphics& g, int x, int y, int w, int h, float pos, float a0, float a1, juce::Slider& s) {
     const auto c = juce::Rectangle<int>(x, y, w, h).toFloat().getCentre();
     const float a = a0 + pos * (a1 - a0);
-    if (s.getName() == "speed") {                         // black selector knob with bar handle
-        g.setColour(juce::Colours::black.withAlpha(0.3f));  g.fillEllipse(c.x - 53, c.y - 46, 110, 110);
-        g.setGradientFill({ juce::Colour(0xfff0f0ee), c.x - 55, c.y - 55, juce::Colour(0xff77787a), c.x + 55, c.y + 55, false });
-        g.fillEllipse(c.x - 56, c.y - 56, 112, 112);
-        g.setColour(juce::Colour(0xff1b1b1c));             g.fillEllipse(c.x - 48, c.y - 48, 96, 96);
-        juce::Path bar; bar.addRoundedRectangle(-14.0f, -60.0f, 28.0f, 120.0f, 7.0f);
-        g.setColour(juce::Colour(0xff2c2c2e));             g.fillPath(bar, juce::AffineTransform::rotation(a).translated(c.x, c.y));
-        g.setColour(juce::Colours::white);
-        g.drawLine({ c.getPointOnCircumference(18.0f, a), c.getPointOnCircumference(52.0f, a) }, 5.0f);
+    if (s.getName() == "transport") {                       // brushed selector with bar handle
+        g.setColour(juce::Colours::black.withAlpha(0.28f)); g.fillEllipse(c.x - 72, c.y - 62, 156, 156);
+        g.setGradientFill({ juce::Colour(0xfff4f3f0), c.x - 60, c.y - 70, juce::Colour(0xff77756f), c.x + 60, c.y + 70, false });
+        g.fillEllipse(c.x - 75, c.y - 75, 150, 150);
+        juce::Path bar; bar.addRoundedRectangle(-19.0f, -92.0f, 38.0f, 180.0f, 8.0f);
+        const auto turn = juce::AffineTransform::rotation(a).translated(c.x, c.y);
+        g.setColour(juce::Colours::black.withAlpha(0.3f)); g.fillPath(bar, turn.translated(6, 8));
+        g.setGradientFill({ juce::Colour(0xfffaf9f6), c.x - 30, c.y - 40, juce::Colour(0xff8a8781), c.x + 30, c.y + 40, false });
+        g.fillPath(bar, turn);
+        g.setColour(ink); g.drawLine({ c.getPointOnCircumference(30.0f, a), c.getPointOnCircumference(84.0f, a) }, 6.0f);
         return;
     }
-    const float r = (float) s.getProperties()["cap"];     // knob body is in the artwork: draw the index only
+    const float r = (float) s.getProperties()["cap"];       // knob body is artwork: draw the index only
     g.setColour(ink);
-    g.drawLine({ c.getPointOnCircumference(r * 0.38f, a), c.getPointOnCircumference(r * 0.93f, a) }, r > 40 ? 5.0f : 4.0f);
-    g.setColour(juce::Colours::white.withAlpha(0.9f));
-    g.drawLine({ c.getPointOnCircumference(r * 1.07f, a), c.getPointOnCircumference(r * 1.30f, a) }, 3.5f);
-    if (!s.isEnabled()) { g.setColour(juce::Colour(0x88222222)); g.fillEllipse(c.x - r * 1.4f, c.y - r * 1.4f, r * 2.8f, r * 2.8f); }
+    g.drawLine({ c.getPointOnCircumference(r * 0.40f, a), c.getPointOnCircumference(r * 0.98f, a) }, r > 40 ? 7.0f : 5.5f);
+    if (!s.isEnabled()) { g.setColour(juce::Colour(0x8a1e1e1e)); g.fillEllipse(c.x - r * 1.35f, c.y - r * 1.35f, r * 2.7f, r * 2.7f); }
 }
 
 void Toggle::paintButton(juce::Graphics& g, bool, bool) {
     const auto c = getLocalBounds().toFloat().getCentre();
-    juce::Path hex;
-    hex.addPolygon(c, 6, 31.0f, horizontal ? 0.0f : juce::MathConstants<float>::halfPi);
-    g.setGradientFill({ juce::Colour(0xffd9d6cf), c.x - 30, c.y - 30, juce::Colour(0xff5d5a55), c.x + 30, c.y + 30, false });
+    g.setColour(juce::Colours::black.withAlpha(0.35f)); g.fillEllipse(c.x - 30, c.y - 24, 66, 62);
+    juce::Path hex; hex.addPolygon(c, 6, 32.0f, 0.0f);
+    g.setGradientFill({ juce::Colour(0xffe2ded6), c.x - 28, c.y - 30, juce::Colour(0xff55524c), c.x + 28, c.y + 30, false });
     g.fillPath(hex);
-    g.setColour(juce::Colour(0xff35332f)); g.fillEllipse(c.x - 18, c.y - 18, 36, 36);
-    const float d = getToggleState() ? 21.0f : -21.0f;
-    const auto tip = horizontal ? c.translated(d, 0) : c.translated(0, d);
-    g.setColour(juce::Colour(0xff8c8982)); g.drawLine({ c, tip }, 17.0f);
-    g.setColour(juce::Colour(0xffe6e3dc)); g.drawLine({ c, tip }, 6.0f);
-    g.setGradientFill({ juce::Colours::white, tip.x - 8, tip.y - 8, juce::Colour(0xff6f6c66), tip.x + 12, tip.y + 12, true });
-    g.fillEllipse(tip.x - 11, tip.y - 11, 22, 22);
+    g.setColour(juce::Colour(0xff2c2a27)); g.fillEllipse(c.x - 19, c.y - 19, 38, 38);
+    const auto tip = c.translated(getToggleState() ? 24.0f : -24.0f, -6.0f);
+    g.setColour(juce::Colour(0xff7f7c75)); g.drawLine({ c, tip }, 18.0f);
+    g.setColour(juce::Colour(0xffeeebe4)); g.drawLine({ c, tip }, 6.0f);
+    g.setGradientFill({ juce::Colours::white, tip.x - 7, tip.y - 7, juce::Colour(0xff6c6962), tip.x + 13, tip.y + 13, true });
+    g.fillEllipse(tip.x - 13, tip.y - 13, 26, 26);
 }
 
 void Hotspot::paintButton(juce::Graphics& g, bool over, bool down) {
-    const float a = down ? 0.35f : getToggleState() ? 0.28f : over ? 0.10f : 0.0f;
+    const float a = down ? 0.40f : getToggleState() ? 0.30f : (over && isEnabled()) ? 0.12f : 0.0f;
     g.setColour(juce::Colour(0xffffb84d).withAlpha(a));
-    g.fillRoundedRectangle(getLocalBounds().toFloat().reduced(3.0f), 5.0f);
+    g.fillRoundedRectangle(getLocalBounds().toFloat().reduced(3.0f), 6.0f);
 }
 
 Deck::Deck(Reel377Processor& p) : proc(p) {
     setLookAndFeel(&look);
     plate = juce::ImageCache::getFromMemory(BinaryData::plate_jpg, BinaryData::plate_jpgSize);
-    hubL = juce::ImageCache::getFromMemory(BinaryData::hub_l_png, BinaryData::hub_l_pngSize);
-    hubR = juce::ImageCache::getFromMemory(BinaryData::hub_r_png, BinaryData::hub_r_pngSize);
+    reelL = juce::ImageCache::getFromMemory(BinaryData::reel_l_png, BinaryData::reel_l_pngSize);
+    reelR = juce::ImageCache::getFromMemory(BinaryData::reel_r_png, BinaryData::reel_r_pngSize);
 
-    auto knob = [this](juce::Slider& s, float cx, float cy, float cap, const char* id, const char* title) {
+    auto setup = [this](juce::Slider& s, float cx, float cy, float cap, float size, const char* title) {
         addAndMakeVisible(s);
         s.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
         s.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
         s.getProperties().set("cap", cap);
         s.setTitle(title);
-        const float size = cap * 3.0f;
         s.setBounds(box(cx, cy, size, size).toNearestInt());
+    };
+    auto knob = [&](juce::Slider& s, float cx, float cy, float cap, const char* id, const char* title) {
+        setup(s, cx, cy, cap, cap * 2.9f, title);
         s.setPopupDisplayEnabled(true, true, this);
         return std::make_unique<SA>(proc.state, id, s);
     };
-    inLAtt  = knob(inL,  569,  968,  45, "inL",  "Input Gain L");
-    inRAtt  = knob(inR,  795,  968,  45, "inR",  "Input Gain R");
-    outAtt  = knob(out,  1891, 968,  45, "out",  "Line Out");
-    mixAtt  = knob(mix,  1287, 1200, 33, "mix",  "Mix");
-    hissAtt = knob(hiss, 1778, 1200, 33, "hiss", "Hiss");
-    wowAtt  = knob(wow,  2005, 1200, 33, "wow",  "Wow & Flutter");
+    inLAtt  = knob(inL,  501, 1071, 46, "inL", "Input Gain L");
+    inRAtt  = knob(inR,  729, 1071, 46, "inR", "Input Gain R");
+    outLAtt = knob(outL, 1843, 1071, 46, "out", "Output Trim (L/R share one control)");
+    outRAtt = knob(outR, 2071, 1071, 46, "out", "Output Trim (L/R share one control)");
+    mixAtt  = knob(mix,  1288, 1280, 34, "mix", "Mix");
+    wowAtt  = knob(wow,  2071, 1280, 34, "wow", "Wow & Flutter");
 
-    speed.setName("speed");
-    speedAtt = knob(speed, 557, 662, 50, "speed", "Tape Speed");
-    speed.setSliderStyle(juce::Slider::Rotary);       // point at a speed: click or turn
-    speed.setPopupDisplayEnabled(false, false, nullptr);
-    // pointer angles match the three printed dots: 7.5 / 3.75 / 1.875 ips
-    speed.setRotaryParameters(juce::degreesToRadians(52.0f), juce::degreesToRadians(128.0f), true);
+    setup(speed, 499, 825, 40, 110, "Tape Speed");
+    speedAtt = std::make_unique<SA>(proc.state, "speed", speed);
+    speed.setSliderStyle(juce::Slider::Rotary);
+    speed.setRotaryParameters(rad(55.0f), rad(125.0f), true);
 
-    addAndMakeVisible(monitor); monitor.setTitle("Monitor");     monitor.setBounds(box(1288, 1102, 100, 80).toNearestInt());
-    addAndMakeVisible(tape);    tape.setTitle("Tape Select");    tape.setBounds(box(682, 1209, 80, 100).toNearestInt());
-    monitorAtt = std::make_unique<BA>(proc.state, "monitor", monitor);
+    transport.setName("transport");                          // animation only, no audio parameter
+    setup(transport, 2018, 792, 60, 200, "Transport (reel animation only)");
+    transport.setSliderStyle(juce::Slider::Rotary);
+    transport.setRange(0, 3, 1);
+    transport.setRotaryParameters(rad(-48.0f), rad(48.0f), true);
+    transport.setValue(prop("uiTransport", (float) forward), juce::dontSendNotification);
+    transport.onValueChange = [this] { setProp("uiTransport", (int) transport.getValue()); };
+
+    auto toggle = [this](Toggle& t, float cx, const char* title) {
+        addAndMakeVisible(t); t.setTitle(title); t.setBounds(box(cx, 1281, 104, 76).toNearestInt());
+    };
+    toggle(tape, 731, "Tape Select");      tape.setClickingTogglesState(true);
+    toggle(monitor, 1076, "Monitor");      monitor.setClickingTogglesState(true);
+    toggle(noise, 1500, "Noise (scroll to set level)");
     tapeAtt    = std::make_unique<BA>(proc.state, "tape", tape);
+    monitorAtt = std::make_unique<BA>(proc.state, "monitor", monitor);
+    noise.onClick = [this] { toggleNoise(); };
+    noise.onWheel = [this](float dy) { setNormal("hiss", getNormal("hiss") + (dy > 0 ? 0.05f : -0.05f)); };
 
-    addAndMakeVisible(link); link.setTitle("Link L/R"); link.setClickingTogglesState(true);
-    link.setBounds(box(2137, 125, 72, 44).toNearestInt());
+    auto hot = [this](Hotspot& b, float cx, float cy, float w, float h, const char* title) {
+        addAndMakeVisible(b); b.setTitle(title); b.setBounds(box(cx, cy, w, h).toNearestInt());
+    };
+    hot(prev, 1060, 82, 42, 40, "Previous preset");  prev.onClick = [this] { stepPreset(-1); };
+    hot(next, 1516, 82, 42, 40, "Next preset");      next.onClick = [this] { stepPreset(1); };
+    hot(ab, 1988, 82, 66, 42, "A/B compare");        ab.onClick = [this] { switchAB(); };
+    hot(bypass, 2084, 82, 102, 42, "Bypass");        bypass.onClick = [this] { toggleBypass(); };
+    hot(link, 2184, 82, 72, 42, "Link L/R");         link.setClickingTogglesState(true);
     linkAtt = std::make_unique<BA>(proc.state, "link", link);
-
-    addAndMakeVisible(reset); reset.setTitle("Reset counter");     // display only, no parameter
-    reset.setBounds(box(680, 418, 40, 40).toNearestInt());
-    reset.onClick = [this] { counter = 0; repaint(); };
+    hot(reset, 617, 666, 46, 46, "Reset counter");   reset.onClick = [this] { counter = 0.0; repaint(); };
+    hot(bias, 505, 1280, 100, 100, "Bias");          bias.setTooltip("Bias: fixed in this version");
+    hot(saturation, 1844, 1280, 100, 100, "Saturation / Drive");
+    saturation.setTooltip("Saturation is driven by Input Gain in this version");
+    bias.setEnabled(false); saturation.setEnabled(false);
+    noise.setTooltip("Noise on/off. Mouse wheel sets the level");
+    transport.setTooltip("Reel animation only: does not change the sound");
+    outL.setTooltip("Output trim: one control for both channels");
+    outR.setTooltip("Output trim: one control for both channels");
 
     setSize(artW, artH);
     timerCallback();
@@ -111,133 +146,177 @@ Deck::Deck(Reel377Processor& p) : proc(p) {
 
 Deck::~Deck() { setLookAndFeel(nullptr); }
 
-void Deck::timerCallback() {
-    const float step = 0.10f / (float) (1 << (int) param("speed"));
-    angleL += step;
-    angleR += step * 1.25f;                                  // take-up pack turns at its own rate
-    counter = std::fmod(counter + step * 0.25, 10000.0);
-    levelL = proc.vuL.load();
-    levelR = proc.vuR.load();
-    const bool linked = param("link") > 0.5f;
-    if (inR.isEnabled() == linked) inR.setEnabled(!linked);
-    for (auto r : { box(1021, 428, 440, 440), box(1554, 428, 440, 440), box(1124, 950, 280, 140),
-                    box(1454, 950, 280, 140), box(573, 416, 150, 50), box(1288, 1102, 380, 40) })
-        repaint(r.toNearestInt());
+void Deck::setNormal(const char* id, float v) {
+    auto* q = proc.state.getParameter(id);
+    q->beginChangeGesture();
+    q->setValueNotifyingHost(juce::jlimit(0.0f, 1.0f, v));
+    q->endChangeGesture();
 }
 
-void Deck::paintReel(juce::Graphics& g, juce::Point<float> c, const juce::Image& hub, float angle) {
-    auto disc = [&](float r) { return juce::Rectangle<float>(r * 2, r * 2).withCentre(c); };
-    g.setColour(juce::Colours::black.withAlpha(0.12f)); g.fillEllipse(disc(208).translated(6, 10));
-    g.setColour(juce::Colour(0x55c4c8ca));              g.fillEllipse(disc(210));          // clear flange
-    g.setColour(juce::Colour(0xff4d342a));              g.fillEllipse(disc(157));          // tape pack
-    g.setColour(juce::Colours::white.withAlpha(0.05f));
-    for (float r = 76; r < 154; r += 5) g.drawEllipse(disc(r), 1.2f);
+float Deck::prop(const juce::String& name, float fallback) const {
+    return (float) (double) proc.state.state.getProperty(name, (double) fallback);
+}
 
-    juce::Path spokes;
-    for (int k = 0; k < 3; ++k) {
-        juce::Path s;
-        s.startNewSubPath(-27, -55); s.lineTo(-52, -186);
-        s.quadraticTo(0, -202, 52, -186); s.lineTo(27, -55); s.closeSubPath();
-        spokes.addPath(s, juce::AffineTransform::rotation(angle + (float) k * 2.0944f).translated(c.x, c.y));
+// Mix 0 % + Line Out 0 dB is the processor's latency-aligned dry path, i.e. a true bypass.
+void Deck::toggleBypass() {
+    if (prop("uiBypass", 0) > 0.5f) {
+        setProp("uiBypass", 0);
+        setNormal("mix", prop("uiBypassMix", 1.0f));
+        setNormal("out", prop("uiBypassOut", getNormal("out")));
+    } else {
+        setProp("uiBypassMix", getNormal("mix"));
+        setProp("uiBypassOut", getNormal("out"));
+        setProp("uiBypass", 1);
+        setNormal("mix", 0.0f);
+        setNormal("out", proc.state.getParameter("out")->convertTo0to1(0.0f));
     }
-    g.setColour(juce::Colour(0x66d5d9db)); g.fillPath(spokes);
-    g.setColour(juce::Colour(0xaaf4f6f7)); g.strokePath(spokes, juce::PathStrokeType(4.0f));
-    g.drawEllipse(disc(209), 4.0f);
-    g.setColour(juce::Colour(0x70777b7e)); g.drawEllipse(disc(199), 2.0f);
-    g.drawImageTransformed(hub, juce::AffineTransform::rotation(angle, (float) hub.getWidth() / 2, (float) hub.getHeight() / 2)
-                                    .translated(c.x - (float) hub.getWidth() / 2, c.y - (float) hub.getHeight() / 2));
+}
+
+void Deck::toggleNoise() {
+    if (getNormal("hiss") > 0.0f) { setProp("uiHiss", getNormal("hiss")); setNormal("hiss", 0.0f); }
+    else setNormal("hiss", prop("uiHiss", proc.state.getParameter("hiss")->getDefaultValue()));
+}
+
+void Deck::switchAB() {
+    if (prop("uiBypass", 0) > 0.5f) toggleBypass();
+    const int from = (int) prop("uiAB", 0), to = 1 - from;
+    for (auto* id : paramIds) setProp("uiAB" + juce::String(from) + id, getNormal(id));
+    setProp("uiAB", to);
+    for (auto* id : paramIds)
+        setNormal(id, prop("uiAB" + juce::String(to) + id, getNormal(id)));
+    repaint();
+}
+
+void Deck::stepPreset(int delta) {
+    if (prop("uiBypass", 0) > 0.5f) toggleBypass();
+    const int i = ((int) prop("uiPreset", 0) + delta + numPresets) % numPresets;
+    const auto& pr = presets[i];
+    setProp("uiPreset", i);
+    auto set = [this](const char* id, float plain) { setNormal(id, proc.state.getParameter(id)->convertTo0to1(plain)); };
+    set("link", 1); set("monitor", 1);
+    set("inL", pr.in); set("inR", pr.in); set("speed", pr.speed); set("tape", pr.tape);
+    set("out", pr.out); set("mix", pr.mix); set("hiss", pr.hiss); set("wow", pr.wow);
+    repaint();
+}
+
+void Deck::timerCallback() {
+    const int mode = (int) transport.getValue();
+    const float base = 0.11f / (float) (1 << (int) param("speed"));
+    const float step = mode == stop ? 0.0f : mode == forward ? base : mode == rewind ? -0.45f : 0.45f;
+    angleL += step;
+    angleR += step * 1.22f;
+    counter = std::fmod(counter + step * 0.25 + 10000.0, 10000.0);
+    levelL = proc.vuL.load();
+    levelR = proc.vuR.load();
+
+    const bool linked = param("link") > 0.5f;
+    if (inR.isEnabled() == linked) inR.setEnabled(!linked);
+    noise.setToggleState(param("hiss") > 0.0f, juce::dontSendNotification);
+    bypass.setToggleState(prop("uiBypass", 0) > 0.5f, juce::dontSendNotification);
+
+    if (step != 0.0f) for (float x : { 884.0f, 1691.0f }) repaint(box(x, 500, 560, 580).toNearestInt());
+    for (float x : { 1078.0f, 1500.0f }) repaint(box(x, 1060, 340, 190).toNearestInt());
+    repaint(box(497, 666, 170, 60).toNearestInt());
+    repaint(box(1288, 82, 420, 50).toNearestInt());
+    repaint(box(1988, 82, 70, 46).toNearestInt());
 }
 
 void Deck::paintMeter(juce::Graphics& g, juce::Rectangle<float> face, float db) {
-    g.setGradientFill({ juce::Colour(0xfffff0bf), face.getCentreX(), face.getBottom(),
-                        juce::Colour(0xffe0bd80), face.getX(), face.getY(), true });
+    g.setGradientFill({ juce::Colour(0xfffff3cc), face.getCentreX(), face.getY(),
+                        juce::Colour(0xffe3cfa4), face.getX(), face.getBottom(), true });
     g.fillRect(face);
-    const juce::Point<float> pivot { face.getCentreX(), face.getBottom() + 22 };
-    // linear in voltage, like a real VU movement
-    auto angleFor = [](float v) {
+    const juce::Point<float> pivot { face.getCentreX(), face.getBottom() + 28 };
+    auto angleFor = [](float v) {                            // linear in voltage, like a VU movement
         const float n = juce::jlimit(0.0f, 1.0f, (juce::Decibels::decibelsToGain(v) - 0.1f) / (1.4125f - 0.1f));
         return juce::jmap(n, -0.82f, 0.82f);
     };
-    const juce::Colour red { 0xffb8271e };
     juce::Path arc, hot;
-    arc.addCentredArc(pivot.x, pivot.y, 112, 112, 0, angleFor(-20), angleFor(0), true);
-    hot.addCentredArc(pivot.x, pivot.y, 112, 112, 0, angleFor(0), angleFor(3), true);
-    g.setColour(ink); g.strokePath(arc, juce::PathStrokeType(2.0f));
-    g.setColour(red); g.strokePath(hot, juce::PathStrokeType(7.0f));
-    g.setFont(font(18.0f));
+    arc.addCentredArc(pivot.x, pivot.y, 138, 138, 0, angleFor(-20), angleFor(0), true);
+    hot.addCentredArc(pivot.x, pivot.y, 138, 138, 0, angleFor(0), angleFor(3), true);
+    g.setColour(ink); g.strokePath(arc, juce::PathStrokeType(2.5f));
+    g.setColour(red); g.strokePath(hot, juce::PathStrokeType(9.0f));
+    g.setFont(font(23.0f));
     for (int v : { -20, -10, -7, -5, -3, -1, 0, 1, 2, 3 }) {
         const float a = angleFor((float) v);
         g.setColour(v > 0 ? red : ink);
-        g.drawLine({ pivot.getPointOnCircumference(112, a), pivot.getPointOnCircumference(122, a) }, 2.0f);
-        const float rad = (v == 1 || v == -1) ? 131.0f : 136.0f;
+        g.drawLine({ pivot.getPointOnCircumference(138, a), pivot.getPointOnCircumference(151, a) }, 2.5f);
+        const float r = (v == 1 || v == -1) ? 161.0f : 168.0f;
         g.drawText((v > 0 ? "+" : "") + juce::String(v),
-                   juce::Rectangle<float>(34, 18).withCentre(pivot.getPointOnCircumference(rad, a)), juce::Justification::centred);
+                   juce::Rectangle<float>(42, 22).withCentre(pivot.getPointOnCircumference(r, a)), juce::Justification::centred);
     }
-    g.setColour(ink); g.setFont(font(23.0f, true));
-    g.drawText("LEVEL", face.withTrimmedTop(76).withHeight(28), juce::Justification::centred);
+    g.setColour(ink); g.setFont(font(24.0f));
+    g.drawText("VU / LEVEL", face.withTrimmedTop(100).withHeight(30), juce::Justification::centred);
     {
         juce::Graphics::ScopedSaveState save(g);
         g.reduceClipRegion(face.toNearestInt());
-        g.drawLine({ pivot, pivot.getPointOnCircumference(128, angleFor(db)) }, 3.0f);
+        g.drawLine({ pivot, pivot.getPointOnCircumference(160, angleFor(db)) }, 3.5f);
     }
     juce::Path cap;
-    cap.addCentredArc(pivot.x, face.getBottom(), 34, 17, 0, -juce::MathConstants<float>::halfPi, juce::MathConstants<float>::halfPi, true);
+    cap.addCentredArc(pivot.x, face.getBottom(), 40, 19, 0, -juce::MathConstants<float>::halfPi, juce::MathConstants<float>::halfPi, true);
     cap.closeSubPath(); g.fillPath(cap);
+    g.setGradientFill({ juce::Colours::black.withAlpha(0.22f), 0, face.getY(), juce::Colours::transparentBlack, 0, face.getY() + 22, false });
+    g.fillRect(face.withHeight(22));                          // bezel shadow
 }
 
 void Deck::paint(juce::Graphics& g) {
+    g.setImageResamplingQuality(juce::Graphics::highResamplingQuality);
     g.drawImageAt(plate, 0, 0);
 
-    // tape path from the packs down to the head block
-    g.setColour(juce::Colour(0xff4d342a));
-    g.drawLine({ at(896, 517), at(1026, 706) }, 4.0f);
-    g.drawLine({ at(1682, 515), at(1540, 694) }, 4.0f);
-    paintReel(g, at(1021, 428), hubL, angleL);
-    paintReel(g, at(1554, 428), hubR, angleR);
+    g.setColour(juce::Colour(0xff6a4434));                    // tape from packs to rollers
+    g.drawLine({ at(776, 570), at(937, 750) }, 4.5f);
+    g.drawLine({ at(1808, 574), at(1640, 752) }, 4.5f);
+    auto reelAt = [&](const juce::Image& img, float cx, float angle) {
+        const float half = (float) img.getWidth() / 2.0f;
+        const auto c = at(cx, 411);
+        g.drawImageTransformed(img, juce::AffineTransform::rotation(angle, half, half).translated(c.x - half, c.y - half));
+    };
+    reelAt(reelL, 884, angleL);
+    reelAt(reelR, 1691, angleR);
 
-    paintMeter(g, { 989.0f - ox, 885.0f - oy, 270.0f, 130.0f }, levelL);
-    paintMeter(g, { 1319.0f - ox, 885.0f - oy, 270.0f, 130.0f }, levelR);
+    paintMeter(g, { 916.0f - ox, 981.0f - oy, 324.0f, 158.0f }, levelL);
+    paintMeter(g, { 1338.0f - ox, 981.0f - oy, 324.0f, 158.0f }, levelR);
 
-    const bool onTape = param("monitor") > 0.5f;
-    const auto lamp = at(onTape ? 1453.0f : 1122.0f, 1102.0f);
-    g.setColour(juce::Colour(0x55ffb347)); g.fillEllipse(juce::Rectangle<float>(34, 34).withCentre(lamp));
-    g.setColour(juce::Colour(0xffffc266)); g.fillEllipse(juce::Rectangle<float>(13, 13).withCentre(lamp));
-
-    const int n = (int) counter;                             // counter digits
+    // counter digits
+    const int n = (int) counter;
     for (int i = 0, div = 1000; i < 4; ++i, div /= 10) {
-        const auto cell = box(524.0f + 31.5f * (float) i, 417, 29, 36);
-        g.setGradientFill({ juce::Colour(0xff111111), 0, cell.getY(), juce::Colour(0xff111111), 0, cell.getBottom(), false });
-        g.fillRect(cell);
-        g.setColour(juce::Colour(0xffeeeeea)); g.setFont(font(32.0f));
+        const auto cell = box(447.0f + 33.7f * (float) i, 666, 31, 40);
+        g.setColour(juce::Colour(0xff111111)); g.fillRect(cell);
+        g.setColour(juce::Colour(0xfff0efe9)); g.setFont(font(38.0f));
         g.drawText(juce::String((n / div) % 10), cell, juce::Justification::centred);
     }
 
-    g.setColour(cream); g.setFont(font(21.0f));              // scale ends show the real parameter ranges
-    for (float x : { 569.0f, 795.0f }) {
-        g.drawText("-24", box(x - 57, 1040, 60, 24), juce::Justification::centred);
-        g.drawText("+24", box(x + 62, 1040, 60, 24), juce::Justification::centred);
+    g.setColour(juce::Colour(0xff1b1b1c));                    // preset name
+    g.fillRect(box(1288, 82, 400, 34));
+    g.setColour(cream); g.setFont(font(27.0f));
+    g.drawText(presets[juce::jlimit(0, numPresets - 1, (int) prop("uiPreset", 0))].name, box(1288, 82, 400, 34), juce::Justification::centred);
+    g.setColour(juce::Colour(0xff252526)); g.fillRect(box(1988, 82, 56, 30));
+    const bool isB = prop("uiAB", 0) > 0.5f;
+    g.setColour(cream); g.setFont(font(27.0f, true));
+    g.drawText(isB ? "a/B" : "A/b", box(1988, 82, 60, 32), juce::Justification::centred);
+
+    g.setFont(font(22.0f));                                   // scale ends: the real ranges
+    for (float x : { 501.0f, 729.0f }) {
+        g.drawText("-24", box(x - 58, 1137, 64, 26), juce::Justification::centred);
+        g.drawText("+24", box(x + 64, 1137, 64, 26), juce::Justification::centred);
     }
-    auto ends = [&](float x, const char* lo, const char* hi) {
-        g.drawText(lo, box(x - 58, 1262, 60, 24), juce::Justification::centred);
-        g.drawText(hi, box(x + 62, 1262, 60, 24), juce::Justification::centred);
-    };
-    ends(1287, "DRY", "WET"); ends(1778, "0%", "200%"); ends(2005, "0%", "200%");
-    g.drawText("NORMAL", box(682, 1163, 160, 24), juce::Justification::centred);
-    g.drawText("SPECIAL", box(682, 1255, 160, 24), juce::Justification::centred);
+    for (float x : { 505.0f, 732.0f, 1843.0f, 2071.0f }) g.drawText("dB", box(x - 2, 1156, 50, 26), juce::Justification::centred);
+    g.drawText("0%", box(2019, 1331, 60, 26), juce::Justification::centred);
+    g.drawText("200%", box(2133, 1331, 72, 26), juce::Justification::centred);
 
-    g.setFont(font(24.0f, true));
-    g.drawText("TAPE SELECT", box(682, 1295, 220, 28), juce::Justification::centred);
-    g.drawText("LINE OUT", box(1891, 1069, 220, 28), juce::Justification::centred);
-    g.drawText("MIX", box(1287, 1295, 220, 28), juce::Justification::centred);
-    g.drawText("HISS", box(1778, 1295, 220, 28), juce::Justification::centred);
-    g.drawText("WOW & FLUTTER", box(2005, 1295, 220, 28), juce::Justification::centred);
+    g.setColour(ink); g.setFont(font(24.0f, true));           // transport legend
+    const char* names[] = { "STOP", "FWD", "REW", "FF" };
+    const float angles[] = { -48.0f, -16.0f, 16.0f, 48.0f };
+    const auto hub = at(2018, 792);
+    for (int i = 0; i < 4; ++i) {
+        g.fillEllipse(juce::Rectangle<float>(9, 9).withCentre(hub.getPointOnCircumference(104.0f, rad(angles[i]))));
+        g.drawText(names[i], juce::Rectangle<float>(74, 26).withCentre(hub.getPointOnCircumference(136.0f, rad(angles[i]))), juce::Justification::centred);
+    }
 }
-
 
 Reel377Editor::Reel377Editor(Reel377Processor& p) : AudioProcessorEditor(p), deck(p) {
     addAndMakeVisible(deck);
     setResizable(true, true);
-    setResizeLimits(840, 840 * artH / artW, 1600, 1600 * artH / artW);
+    setResizeLimits(840, 840 * artH / artW, 2106, artH);
     getConstrainer()->setFixedAspectRatio((double) artW / artH);
     setSize(1100, 1100 * artH / artW);
 }
