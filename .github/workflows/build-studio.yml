@@ -1,4 +1,4 @@
-name: Build Reel377 Studio (Windows)
+name: Build Eliya 377 (Windows)
 on:
   push:
     paths: ['studio/**', '.github/workflows/build-studio.yml']
@@ -15,21 +15,22 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory out/VST3, out/Standalone | Out-Null
-          $a = 'build/Reel377Studio_artefacts/Release'
-          Copy-Item -Recurse "$a/VST3/Reel377Studio.vst3" out/VST3/
-          Copy-Item "$a/Standalone/Reel377Studio.exe" out/Standalone/
-          $app = Start-Process out/Standalone/Reel377Studio.exe -PassThru
+          $a = 'build/Eliya377_artefacts/Release'
+          Copy-Item -Recurse "$a/VST3/Eliya 377.vst3" out/VST3/
+          Copy-Item "$a/Standalone/Eliya 377.exe" out/Standalone/
+          Copy-Item studio/ELIYA377_REPORT.md out/
+          $app = Start-Process 'out/Standalone/Eliya 377.exe' -PassThru
           Start-Sleep 8
           if ($app.HasExited) { Write-Output "::error::standalone exited $($app.ExitCode)"; exit 1 }
           Write-Output "::notice title=standalone::started and stayed running"
           Stop-Process -Id $app.Id
           Invoke-WebRequest https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Windows.zip -OutFile pv.zip
           Expand-Archive pv.zip pv
-          $p = Start-Process pv/pluginval.exe -ArgumentList '--strictness-level 5 --validate out/VST3/Reel377Studio.vst3' -Wait -PassThru -RedirectStandardOutput pv.log
+          $p = Start-Process pv/pluginval.exe -ArgumentList '--strictness-level 5 --validate "out/VST3/Eliya 377.vst3"' -Wait -PassThru -RedirectStandardOutput pv.log
           $tail = (Get-Content pv.log -Tail 6) -join '%0A'
           Write-Output "::notice title=pluginval::exit $($p.ExitCode)%0A$tail"
           if ($p.ExitCode -ne 0) { exit 1 }
       - uses: actions/upload-artifact@v4
         with:
-          name: Reel377Studio-windows
+          name: Eliya377-windows
           path: out

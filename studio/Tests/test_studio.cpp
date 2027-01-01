@@ -38,7 +38,65 @@ static double thd(const Buf& y, double f) {
     return 100 * std::sqrt(h) / tone(y, f, from, n);
 }
 
+static void eliyaTests() {
+    std::printf("Saturation modes\n");
+    const char* names[] = { "TC-377 Warm", "Tape Drive", "Soft Tube", "Hard/Console", "Crisp 80s" };
+    for (int mode = 0; mode < 5; ++mode) {
+        StudioParams p = clean(); p.tape.satMode = mode;
+        const double quiet = db(tone(render(p, sine(400, 0.002, 48000)), 400, 24000, 24000) / 0.002);
+        const auto loud = render(p, sine(220, kRefPeak * 2, 96000));
+        const auto high = render(p, sine(7000, kRefPeak * 2, 96000));
+        double alias = 0;                                   // 5th harmonic of 7 kHz folds to 13 kHz
+        for (double f : { 1000.0, 13000.0 }) alias = std::max(alias, tone(high, f, 72000, 24000));
+        std::printf("  %-13s small-signal gain %+.2f dB, THD at +6 VU %5.2f %%, 2nd %.1f dB, 3rd %.1f dB, alias %.1f dBc\n",
+                    names[mode], quiet, thd(loud, 220), db(tone(loud, 440, 72000, 24000) / tone(loud, 220, 72000, 24000)),
+                    db(tone(loud, 660, 72000, 24000) / tone(loud, 220, 72000, 24000)), db(alias / tone(high, 7000, 72000, 24000)));
+        check(std::abs(quiet) < 2.5, "no level jump between modes");
+    }
+    {
+        StudioParams p = clean(); auto e = std::make_unique<StudioEngine>(); e->prepare(fs);
+        auto prev = run(*e, p, sine(200, 0.1, 4800)); double worst = 0, normal = 0;
+        for (size_t i = 1; i < prev.size(); ++i) normal = std::max(normal, std::abs(prev[i] - prev[i - 1]));
+        double last = prev.back(); Buf x = sine(200, 0.1, 48000);
+        for (int blk = 0; blk < 100; ++blk) {
+            p.tape.satMode = blk % 5; Buf part(x.begin() + blk * 480, x.begin() + (blk + 1) * 480);
+            for (double v : run(*e, p, part)) { worst = std::max(worst, std::abs(v - last)); last = v; }
+        }
+        std::printf("  switching while playing: largest step %.4f (steady %.4f)\n", worst, normal);
+        check(worst < 2.5 * normal, "mode switching does not click");
+    }
+    std::printf("Stability\n");
+    {
+        StudioParams p = clean(); p.echo.mode = 2; p.echo.feedback = 0.9; p.tape.tapeEq = true;
+        auto e = std::make_unique<StudioEngine>(); e->prepare(fs);
+        Buf x = sine(300, 0.2, 4800); x[10] = std::nan(""); x[20] = INFINITY; x[30] = -INFINITY; x[40] = 1e300;
+        run(*e, p, x); auto y = run(*e, p, sine(300, 0.2, 96000)); bool fine = true; double pk = 0;
+        for (double v : y) { fine = fine && std::isfinite(v); pk = std::max(pk, std::abs(v)); }
+        check(fine && pk > 0.05 && pk < 4, "NaN/Inf/huge input does not kill the audio");
+        bool ok = true; std::mt19937 g(3); std::uniform_real_distribution<double> u(0, 1);
+        for (double rate : { 22050.0, 44100.0, 48000.0, 88200.0, 96000.0, 192000.0 }) {
+            e->prepare(rate);
+            for (int blk = 0; blk < 600; ++blk) {
+                StudioParams q; auto& t = q.tape;
+                t.inGainL = u(g) * 16; t.inGainR = u(g) * 16; t.sat = u(g); t.bias = u(g) * 2 - 1; t.satMode = (int) (u(g) * 5); t.speed = (int) (u(g) * 3); t.tape = u(g) > .5;
+                t.tapeEq = u(g) > .5; t.eqLo = 20 + u(g) * 1980; t.eqHi = 1000 + u(g) * 15000; t.bypass = u(g) > .9; t.mix = u(g);
+                q.echo.mode = (int) (u(g) * 3); q.echo.seconds = u(g) * 4; q.echo.feedback = u(g); q.echo.mix = u(g);
+                q.speed.on = u(g) > .5; q.speed.ratio = u(g) * 3 - 1; q.speed.driftCents = u(g) * 50;
+                q.driveDb = u(g) * 30 - 12; q.drivePreset = (int) (u(g) * 3);
+                const int n = u(g) > .9 ? 1 : 1 + (int) (u(g) * 4096);
+                std::vector<float> l((size_t) n), r((size_t) n);
+                for (int i = 0; i < n; ++i) { l[(size_t) i] = (float) (u(g) * 4 - 2); r[(size_t) i] = (float) (u(g) * 4 - 2); }
+                e->process(q, l.data(), u(g) > .8 ? nullptr : r.data(), n);
+                for (float v : l) ok = ok && std::isfinite(v) && std::abs(v) < 100;
+            }
+        }
+        check(ok, "3600 random blocks, 22-192 kHz, 1-4096 samples, mono and stereo: finite output");
+        std::printf("  internal NaN recoveries: %d\n", e->recoveries);
+    }
+}
+
 int main() {
+    eliyaTests();
     std::printf("New modules off = v1, sample for sample\n");
     {
         long long diff = 0;
@@ -129,13 +187,15 @@ int main() {
         StudioParams p = clean(); p.adapt.listen = true; p.adapt.amount = 1; p.adapt.instrument = 0;
         auto e = std::make_unique<StudioEngine>(); e->prepare(fs);
         run(*e, p, sine(400, 0.03, (int) (5 * fs)));
-        const auto m = e->analyzer.get(); const auto o = profileOffsets(p.adapt, m);
-        std::printf("  quiet vocal: measured %.1f dBFS RMS -> drive %+.1f dB, sat +%.0f %%\n", m.rmsDb, o.driveDb, o.sat * 100);
-        check(m.valid && o.driveDb > 8, "capture measures and aims for the profile");
+        const auto m = e->analyzer.get(); const auto c = calibrate(p.adapt, m);
+        std::printf("  quiet vocal: %.1f dBFS RMS -> input %+.1f dB, output %+.1f dB, sat %.0f %%\n", m.rmsDb, c.inDb, c.outDb, c.sat * 100);
+        check(m.valid && c.inDb > 8 && std::abs(c.inDb + c.outDb) < 1e-9, "raises a quiet input and compensates the output");
         run(*e, p, sine(400, 0.5, (int) (2 * fs)));
-        check(std::abs(e->analyzer.get().rmsDb - m.rmsDb) < 0.01, "capture freezes its result");
-        p.adapt.amount = 0; const auto z = profileOffsets(p.adapt, m);
-        check(z.driveDb == 0 && z.sat == 0 && z.bias == 0, "amount 0 changes nothing");
+        check(std::abs(e->analyzer.get().rmsDb - m.rmsDb) < 0.01 && e->analyzer.resultCount() > 0, "capture freezes its result");
+        Measurement hot; hot.valid = true; hot.rmsDb = -30; hot.crestDb = 28;
+        check(calibrate(p.adapt, hot).inDb <= -1.0 + 1e-9, "peaks are kept under -3 dBFS");
+        p.adapt.amount = 0; const auto z = calibrate(p.adapt, m);
+        check(z.inDb == 0 && z.driveDb == 0 && z.sat == 0 && z.bias == 0, "amount 0 changes nothing");
         StudioParams d = clean(); d.drivePreset = 2;
         const double heavy = thd(render(d, sine(220, kRefPeak, 96000)), 220);
         d.drivePreset = 1; const double light = thd(render(d, sine(220, kRefPeak, 96000)), 220);

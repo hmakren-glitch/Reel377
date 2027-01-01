@@ -1,333 +1,411 @@
 #include "PluginEditor.h"
 #include "BinaryData.h"
 
+using namespace ui;
+
+bool ui::Scratch::on() const { return proc.state.getRawParameterValue("reelTouch")->load() > 0.5f; }
+juce::RangedAudioParameter* ui::Scratch::ratio() const { return proc.state.getParameter("varispeedRatio"); }
+
 namespace {
-constexpr int artW = 2106, artH = 1390;
-constexpr int ox = 234, oy = 30;                  // plate origin inside the mock-up
-const juce::Colour ink { 0xff121212 }, cream { 0xffe6e1d6 }, red { 0xffb3261c };
-const char* const paramIds[] = { "inL", "inR", "link", "speed", "tape", "monitor", "out", "mix", "hiss", "wow", "bias", "sat", "outR", "outLink",
+constexpr int fullW = 2300, fullH = 1400, compactW = 1500, compactH = 912, barH = 64;
+constexpr int fullBase = 1380, compactBase = 1200;       // window width at 100 %
+const char* const abIds[] = { "inL", "inR", "link", "speed", "tape", "monitor", "out", "mix", "hiss", "wow", "bias", "sat", "outR", "outLink",
     "echoMode", "delayTimeMs", "syncDivision", "feedback", "echoWear", "echoMix", "echoLowCut", "echoHighCut",
-    "tapeEqEnabled", "tapeEqLow", "tapeEqHigh", "instrument", "style", "drivePreset", "adaptAmount" };
-
-juce::Point<float> at(float x, float y) { return { x - ox, y - oy }; }
-juce::Rectangle<float> box(float cx, float cy, float w, float h) { return juce::Rectangle<float>(w, h).withCentre(at(cx, cy)); }
-juce::Font font(float h, bool bold = false) { return juce::Font(juce::FontOptions(h, bold ? juce::Font::bold : juce::Font::plain)); }
-float rad(float deg) { return juce::degreesToRadians(deg); }
-
-// UI-side presets: they only move existing parameters (plain units).
-struct Preset { const char* name; float in, speed, tape, out, mix, hiss, wow; };
+    "tapeEqEnabled", "tapeEqLow", "tapeEqHigh", "instrument", "style", "drivePreset", "adaptAmount", "satMode", "drive" };
+struct Preset { const char* name; float in, speed, tape, out, mix, hiss, wow, satMode; };
 const Preset presets[] = {
-    { "Default Master Tape",  0.0f, 0, 0,  0.0f, 100,  50, 100 },
-    { "Warm 3.75",            6.0f, 1, 0, -4.0f, 100,  50, 100 },
-    { "Lo-Fi 1.875",          6.0f, 2, 0, -3.0f, 100, 100, 160 },
-    { "Special Tape Clean",  -3.0f, 0, 1,  3.0f, 100,  25,  50 },
+    { "Default Master Tape",  0.0f, 0, 0,  0.0f, 100,  50, 100, 0 },
+    { "Warm 3.75",            6.0f, 1, 0, -4.0f, 100,  50, 100, 0 },
+    { "Lo-Fi 1.875",          6.0f, 2, 0, -3.0f, 100, 100, 160, 2 },
+    { "Special Tape Clean",  -3.0f, 0, 1,  3.0f, 100,  25,  50, 0 },
 };
 constexpr int numPresets = (int) (sizeof(presets) / sizeof(presets[0]));
 }
 
-DeckLook::DeckLook() {
-    setColour(juce::BubbleComponent::backgroundColourId, juce::Colour(0xee202020));
-    setColour(juce::BubbleComponent::outlineColourId, cream);
-    setColour(juce::TooltipWindow::textColourId, juce::Colours::white);
-}
-
-void DeckLook::drawRotarySlider(juce::Graphics& g, int x, int y, int w, int h, float pos, float a0, float a1, juce::Slider& s) {
-    const auto c = juce::Rectangle<int>(x, y, w, h).toFloat().getCentre();
-    const float a = a0 + pos * (a1 - a0);
-    if (s.getName() == "transport") {                       // brushed selector with bar handle
-        g.setColour(juce::Colours::black.withAlpha(0.28f)); g.fillEllipse(c.x - 72, c.y - 62, 156, 156);
-        g.setGradientFill({ juce::Colour(0xfff4f3f0), c.x - 60, c.y - 70, juce::Colour(0xff77756f), c.x + 60, c.y + 70, false });
-        g.fillEllipse(c.x - 75, c.y - 75, 150, 150);
-        juce::Path bar; bar.addRoundedRectangle(-19.0f, -92.0f, 38.0f, 180.0f, 8.0f);
-        const auto turn = juce::AffineTransform::rotation(a).translated(c.x, c.y);
-        g.setColour(juce::Colours::black.withAlpha(0.3f)); g.fillPath(bar, turn.translated(6, 8));
-        g.setGradientFill({ juce::Colour(0xfffaf9f6), c.x - 30, c.y - 40, juce::Colour(0xff8a8781), c.x + 30, c.y + 40, false });
-        g.fillPath(bar, turn);
-        g.setColour(ink); g.drawLine({ c.getPointOnCircumference(30.0f, a), c.getPointOnCircumference(84.0f, a) }, 6.0f);
-        return;
-    }
-    const float r = (float) s.getProperties()["cap"];       // knob body is artwork: draw the index only
-    if (s.getName() == "noise") {                            // except this one, which replaces a switch
-        g.setColour(juce::Colours::black.withAlpha(0.35f)); g.fillEllipse(c.x - r, c.y - r + 5, 2 * r + 5, 2 * r + 5);
-        g.setGradientFill({ juce::Colour(0xfff1efea), c.x - r, c.y - r, juce::Colour(0xff6e6b65), c.x + r, c.y + r, false });
-        g.fillEllipse(c.x - r, c.y - r, 2 * r, 2 * r);
-        g.setColour(cream);
-        for (int i = 0; i <= 6; ++i) {
-            const float t = a0 + (a1 - a0) * (float) i / 6.0f;
-            g.drawLine({ c.getPointOnCircumference(r + 10, t), c.getPointOnCircumference(r + 19, t) }, 2.5f);
-        }
-    }
-    g.setColour(ink);
-    g.drawLine({ c.getPointOnCircumference(r * 0.40f, a), c.getPointOnCircumference(r * 0.98f, a) }, r > 40 ? 7.0f : 5.5f);
-    if (!s.isEnabled()) { g.setColour(juce::Colour(0x8a1e1e1e)); g.fillEllipse(c.x - r * 1.35f, c.y - r * 1.35f, r * 2.7f, r * 2.7f); }
-}
-
-void Toggle::paintButton(juce::Graphics& g, bool, bool) {
-    const auto c = getLocalBounds().toFloat().getCentre();
-    g.setColour(juce::Colours::black.withAlpha(0.35f)); g.fillEllipse(c.x - 30, c.y - 24, 66, 62);
-    juce::Path hex; hex.addPolygon(c, 6, 32.0f, 0.0f);
-    g.setGradientFill({ juce::Colour(0xffe2ded6), c.x - 28, c.y - 30, juce::Colour(0xff55524c), c.x + 28, c.y + 30, false });
-    g.fillPath(hex);
-    g.setColour(juce::Colour(0xff2c2a27)); g.fillEllipse(c.x - 19, c.y - 19, 38, 38);
-    const auto tip = c.translated(getToggleState() ? 24.0f : -24.0f, -6.0f);
-    g.setColour(juce::Colour(0xff7f7c75)); g.drawLine({ c, tip }, 18.0f);
-    g.setColour(juce::Colour(0xffeeebe4)); g.drawLine({ c, tip }, 6.0f);
-    g.setGradientFill({ juce::Colours::white, tip.x - 7, tip.y - 7, juce::Colour(0xff6c6962), tip.x + 13, tip.y + 13, true });
-    g.fillEllipse(tip.x - 13, tip.y - 13, 26, 26);
-}
-
-void Hotspot::paintButton(juce::Graphics& g, bool over, bool down) {
-    const float a = down ? 0.40f : getToggleState() ? 0.30f : (over && isEnabled()) ? 0.12f : 0.0f;
-    g.setColour(juce::Colour(0xffffb84d).withAlpha(a));
-    g.fillRoundedRectangle(getLocalBounds().toFloat().reduced(3.0f), 6.0f);
-}
-
-Deck::Deck(Reel377Processor& p) : proc(p) {
+EliyaEditor::EliyaEditor(EliyaProcessor& p)
+    : AudioProcessorEditor(p), proc(p), reelPadL(p, true), reelPadR(p, true), strip(p, false) {
     setLookAndFeel(&look);
-    plate = juce::ImageCache::getFromMemory(BinaryData::plate_jpg, BinaryData::plate_jpgSize);
+    wood = juce::ImageCache::getFromMemory(BinaryData::wood_jpg, BinaryData::wood_jpgSize);
     reelL = juce::ImageCache::getFromMemory(BinaryData::reel_l_png, BinaryData::reel_l_pngSize);
     reelR = juce::ImageCache::getFromMemory(BinaryData::reel_r_png, BinaryData::reel_r_pngSize);
 
-    auto setup = [this](juce::Slider& s, float cx, float cy, float cap, float size, const char* title) {
-        addAndMakeVisible(s);
-        s.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
-        s.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
-        s.getProperties().set("cap", cap);
-        s.setTitle(title);
-        s.setBounds(box(cx, cy, size, size).toNearestInt());
-    };
-    auto knob = [&](juce::Slider& s, float cx, float cy, float cap, const char* id, const char* title) {
-        setup(s, cx, cy, cap, cap * 2.9f, title);
-        s.setPopupDisplayEnabled(true, true, this);
-        return std::make_unique<SA>(proc.state, id, s);
-    };
-    inLAtt  = knob(inL,  501, 1071, 46, "inL", "Input Gain L");
-    inRAtt  = knob(inR,  729, 1071, 46, "inR", "Input Gain R");
-    outLAtt = knob(outL, 1843, 1071, 46, "out", "Output Trim L");
-    outRAtt = knob(outR, 2071, 1071, 46, "outR", "Output Trim R");
-    mixAtt  = knob(mix,  1288, 1280, 34, "mix", "Mix");
-    wowAtt  = knob(wow,  2071, 1280, 34, "wow", "Wow & Flutter");
-    biasAtt = knob(bias,  505, 1280, 34, "bias", "Bias");
-    satAtt  = knob(saturation, 1844, 1280, 34, "sat", "Saturation / Drive");
-    noise.setName("noise");
-    noiseAtt = knob(noise, 1500, 1280, 32, "hiss", "Noise (Hiss) level");
-    for (auto* s : { &bias, &saturation }) s->setDoubleClickReturnValue(true, 0.0);
+    brushed = juce::Image(juce::Image::RGB, fullW, 660, false);      // brushed aluminium
+    {
+        juce::Graphics g(brushed);
+        g.setGradientFill({ juce::Colour(0xffdcdbd7), 0, 0, juce::Colour(0xffc2c0bb), 0, 660, false });
+        g.fillAll();
+        juce::Random rnd(377);
+        for (int i = 0; i < 9000; ++i) {
+            g.setColour((rnd.nextBool() ? juce::Colours::white : juce::Colours::black).withAlpha(0.025f + rnd.nextFloat() * 0.045f));
+            g.fillRect(rnd.nextInt(fullW) - 200, rnd.nextInt(660), 80 + rnd.nextInt(600), 1);
+        }
+    }
 
-    setup(speed, 499, 825, 40, 110, "Tape Speed");
-    speedAtt = std::make_unique<SA>(proc.state, "speed", speed);
-    speed.setSliderStyle(juce::Slider::Rotary);
-    speed.setRotaryParameters(rad(55.0f), rad(125.0f), true);
+    addAndMakeVisible(face);
+    face.addAndMakeVisible(reelPadL);
+    face.addAndMakeVisible(reelPadR);
 
-    transport.setName("transport");                          // animation only, no audio parameter
-    setup(transport, 2018, 792, 60, 200, "Transport (reel animation only)");
-    transport.setSliderStyle(juce::Slider::Rotary);
-    transport.setRange(0, 3, 1);
-    transport.setRotaryParameters(rad(-48.0f), rad(48.0f), true);
-    transport.setValue(prop("uiTransport", (float) forward), juce::dontSendNotification);
-    transport.onValueChange = [this] { setProp("uiTransport", (int) transport.getValue()); };
-
-    auto toggle = [this](Toggle& t, float cx, const char* title) {
-        addAndMakeVisible(t); t.setTitle(title); t.setBounds(box(cx, 1281, 104, 76).toNearestInt());
+    // one entry per parameter: where it sits in the full view and in the compact view
+    auto add = [this](juce::Component* c, const char* id, const juce::String& name, juce::Rectangle<int> full, int col, int row, int span, int group) {
+        owned.add(c); face.addAndMakeVisible(c);
+        cells.push_back({ c, name, full, { 4 + col * 149, barH + 8 + row * 168, span * 149, 164 }, group });
+        byId.push_back({ id, c });
     };
-    toggle(tape, 731, "Tape Select");      tape.setClickingTogglesState(true);
-    toggle(monitor, 1076, "Monitor");      monitor.setClickingTogglesState(true);
-    tapeAtt    = std::make_unique<BA>(proc.state, "tape", tape);
-    monitorAtt = std::make_unique<BA>(proc.state, "monitor", monitor);
-
-    auto hot = [this](Hotspot& b, float cx, float cy, float w, float h, const char* title) {
-        addAndMakeVisible(b); b.setTitle(title); b.setBounds(box(cx, cy, w, h).toNearestInt());
+    auto knob = [&](const char* id, const char* name, juce::Rectangle<int> full, int col, int row, int group) {
+        add(new Knob(proc.state, id), id, name, full, col, row, 1, group);
     };
-    hot(prev, 1060, 82, 42, 40, "Previous preset");  prev.onClick = [this] { stepPreset(-1); };
-    hot(next, 1516, 82, 42, 40, "Next preset");      next.onClick = [this] { stepPreset(1); };
-    hot(ab, 1988, 82, 66, 42, "A/B compare");        ab.onClick = [this] { switchAB(); };
-    hot(bypass, 2084, 82, 102, 42, "Bypass");        bypass.setClickingTogglesState(true);
-    bypassAtt = std::make_unique<BA>(proc.state, "bypass", bypass);
-    hot(link, 2184, 82, 72, 42, "Link L/R");         link.setClickingTogglesState(true);
-    linkAtt = std::make_unique<BA>(proc.state, "link", link);
-    hot(reset, 617, 666, 46, 46, "Reset counter");   reset.onClick = [this] { counter = 0.0; repaint(); };
-    hot(outLink, 1957, 1158, 92, 34, "Link output L/R"); outLink.setClickingTogglesState(true);
-    outLinkAtt = std::make_unique<BA>(proc.state, "outLink", outLink);
-    outLink.onClick = [this] { if (!outLink.getToggleState()) setNormal("outR", getNormal("out")); };  // no level jump
-    transport.setTooltip("Reel animation only: does not change the sound");
-    addAndMakeVisible(padL); padL.setBounds(box(884, 411, 530, 530).toNearestInt());
-    addAndMakeVisible(padR); padR.setBounds(box(1691, 411, 530, 530).toNearestInt());
-    setSize(artW, artH);
-    timerCallback();
+    auto sw = [&](const char* id, const char* name, Choice::Style st, juce::StringArray items,
+                  juce::Rectangle<int> full, int col, int row, int group, int span = 1) {
+        add(new Choice(proc.state, id, st, items), id, name, full, col, row, span, group);
+    };
+    const juce::StringArray onOff { "OFF", "ON" };
+
+    // tape (dark deck, first column)
+    knob("inL", "INPUT L", { 70, 800, 136, 180 }, 0, 0, 0);
+    knob("inR", "INPUT R", { 206, 800, 136, 180 }, 1, 0, 0);
+    sw("link", "LINK IN", Choice::lamp, { "SPLIT", "LINKED" }, { 342, 800, 136, 180 }, 2, 0, 0);
+    knob("drive", "DRIVE", { 478, 800, 136, 180 }, 3, 0, 0);
+    knob("bias", "BIAS", { 70, 988, 136, 180 }, 4, 0, 0);
+    knob("sat", "SATURATION", { 206, 988, 136, 180 }, 5, 0, 0);
+    knob("wow", "WOW & FLUTTER", { 342, 988, 136, 180 }, 8, 0, 0);
+    knob("hiss", "NOISE", { 478, 988, 136, 180 }, 9, 0, 0);
+    sw("satMode", "TAPE COLOR / SATURATION MODE", Choice::selector, {}, { 74, 1178, 390, 192 }, 6, 0, 0, 2);
+    knob("mix", "MIX", { 478, 1182, 136, 180 }, 0, 1, 0);
+
+    // silver plate
+    sw("tapeStop", "PAUSE", Choice::lever, { "RUN", "PAUSED" }, { 70, 560, 150, 172 }, 4, 4, 0);
+    sw("speed", "TAPE SPEED", Choice::selector, { "19 cm", "9.5 cm", "4.8 cm" }, { 250, 556, 300, 172 }, 1, 1, 0);
+    sw("monitor", "MONITOR", Choice::lever, { "SOURCE", "TAPE" }, { 1330, 560, 160, 172 }, 2, 1, 0);
+    sw("tape", "TAPE SELECT", Choice::lever, { "NORMAL", "SPECIAL" }, { 1510, 560, 160, 172 }, 3, 1, 0);
+    sw("bypass", "BYPASS", Choice::lamp, { "ACTIVE", "BYPASSED" }, { 1700, 560, 160, 172 }, 7, 1, 0);
+
+    // meters column
+    knob("out", "OUTPUT L", { 1192, 1032, 136, 180 }, 4, 1, 0);
+    knob("outR", "OUTPUT R", { 1430, 1032, 136, 180 }, 5, 1, 0);
+    sw("outLink", "LINK OUT", Choice::lamp, { "SPLIT", "LINKED" }, { 1312, 1196, 136, 174 }, 6, 1, 0);
+
+    // echo
+    sw("echoMode", "ECHO MODE", Choice::selector, { "OFF", "DELAY", "ECHO" }, { 646, 806, 244, 180 }, 0, 2, 1);
+    sw("syncDivision", "SYNC", Choice::selector, {}, { 900, 806, 260, 208 }, 1, 2, 1);
+    knob("delayTimeMs", "TIME", { 638, 1022, 134, 176 }, 2, 2, 1);
+    knob("feedback", "FEEDBACK", { 772, 1022, 134, 176 }, 3, 2, 1);
+    knob("echoWear", "ECHO FLUTTER", { 906, 1022, 134, 176 }, 4, 2, 1);
+    knob("echoMix", "ECHO MIX", { 1040, 1022, 134, 176 }, 5, 2, 1);
+    knob("echoLowCut", "LOW CUT", { 706, 1198, 134, 176 }, 6, 2, 1);
+    knob("echoHighCut", "HIGH CUT", { 972, 1198, 134, 176 }, 7, 2, 1);
+
+    // tape EQ (silver plate, right)
+    sw("tapeEqEnabled", "ON / OFF", Choice::lamp, onOff, { 1812, 150, 130, 170 }, 7, 3, 2);
+    knob("tapeEqLow", "FROM", { 1950, 150, 132, 170 }, 8, 3, 2);
+    knob("tapeEqHigh", "UP TO", { 2086, 150, 132, 170 }, 9, 3, 2);
+
+    // profiles and listen
+    sw("listen", "LISTEN / ADAPT", Choice::lamp, { "OFF", "LISTENING" }, { 1590, 800, 140, 172 }, 0, 3, 3);
+    knob("adaptAmount", "AMOUNT", { 1730, 800, 136, 172 }, 1, 3, 3);
+    sw("adaptLock", "LOCK", Choice::lever, { "FREE", "LOCKED" }, { 1866, 800, 140, 172 }, 2, 3, 3);
+    sw("instrument", "INSTRUMENT", Choice::selector, {}, { 1588, 1004, 210, 194 }, 3, 3, 3);
+    sw("style", "STYLE", Choice::selector, { "Pop", "Rock", "Jazz", "80s", "Dreamy" }, { 1808, 1004, 196, 194 }, 4, 3, 3);
+    sw("drivePreset", "PRESET", Choice::selector, { "Off", "Clean Tape", "Guitar Dist." }, { 1588, 1230, 210, 96 }, 5, 3, 3);
+    sw("listenMode", "LISTEN MODE", Choice::selector, {}, { 1808, 1230, 196, 96 }, 6, 3, 3);
+
+    // reel touch
+    sw("reelTouch", "REEL TOUCH", Choice::lever, onOff, { 2052, 800, 150, 136 }, 0, 4, 4);
+    knob("varispeedRatio", "VARISPEED", { 2056, 940, 142, 130 }, 1, 4, 4);
+    knob("pitchDriftCents", "PITCH DRIFT", { 2056, 1072, 142, 130 }, 2, 4, 4);
+    knob("reelReturnMs", "RETURN", { 2056, 1204, 142, 120 }, 3, 4, 4);
+    face.addAndMakeVisible(strip);
+
+    for (auto* b : { &prev, &next, &ab, &view }) face.addAndMakeVisible(b);
+    face.addAndMakeVisible(resetCounter);
+    prev.onClick = [this] { stepPreset(-1); };
+    next.onClick = [this] { stepPreset(1); };
+    ab.onClick = [this] { switchAB(); };
+    view.onClick = [this] { setCompactView(!compact); };
+    resetCounter.onClick = [this] { counter = 0; };
+    face.addAndMakeVisible(scale);
+    scale.addItemList({ "75%", "90%", "100%", "Fit to screen" }, 1);
+    scale.setTextWhenNothingSelected("Custom size");
+    scale.setSelectedId((int) proc.state.state.getProperty("uiScale", 3), juce::dontSendNotification);
+    scale.onChange = [this] { setScaleChoice(scale.getSelectedId()); };
+
+    compact = (bool) proc.state.state.getProperty("uiCompact", false);
+    const int saved = (int) proc.state.state.getProperty(compact ? "uiWidthCompact" : "uiWidthFull", compact ? compactBase : fullBase);
+    setResizable(true, true);
+    const int w = compact ? compactW : fullW, h = compact ? compactH : fullH;
+    setResizeLimits(w * 2 / 5, h * 2 / 5, 2600, 2600);
+    getConstrainer()->setFixedAspectRatio((double) w / h);
+    layout();
+    const int width = juce::jlimit(compact ? 750 : 828, 2300, saved);
+    setSize(width, juce::roundToInt((double) width * h / w));
     startTimerHz(30);
 }
 
-Deck::~Deck() { setLookAndFeel(nullptr); }
+EliyaEditor::~EliyaEditor() { stopTimer(); setLookAndFeel(nullptr); }
 
-void Deck::setNormal(const char* id, float v) {
+void EliyaEditor::layout() {
+    face.setSize(compact ? compactW : fullW, compact ? compactH : fullH);
+    for (auto& c : cells) {
+        const auto r = compact ? c.compact : c.full;
+        c.comp->setBounds(r.withTrimmedTop(compact ? 30 : 28).reduced(compact ? 4 : 0, 0));
+        if (auto* s = dynamic_cast<Choice*>(c.comp)) s->setCompact(compact);
+    }
+    reelPadL.setVisible(!compact); reelPadR.setVisible(!compact);
+    reelPadL.setBounds(325, 95, 470, 470); reelPadR.setBounds(1185, 95, 470, 470);
+    strip.setBounds(compact ? juce::Rectangle<int>(4 + 5 * 149, barH + 8 + 4 * 168 + 30, 2 * 149, 130)
+                            : juce::Rectangle<int>(2052, 1326, 150, 52));
+    prev.setBounds(compact ? juce::Rectangle<int>(250, 12, 40, 40) : juce::Rectangle<int>(640, 10, 48, 44));
+    next.setBounds(compact ? juce::Rectangle<int>(640, 12, 40, 40) : juce::Rectangle<int>(1192, 10, 48, 44));
+    ab.setBounds(compact ? juce::Rectangle<int>(700, 12, 90, 40) : juce::Rectangle<int>(1270, 10, 110, 44));
+    view.setBounds(compact ? juce::Rectangle<int>(1050, 12, 190, 40) : juce::Rectangle<int>(1790, 10, 190, 44));
+    view.setButtonText(compact ? "FULL VIEW" : "COMPACT VIEW");
+    scale.setBounds(compact ? juce::Rectangle<int>(1260, 12, 220, 40) : juce::Rectangle<int>(2000, 10, 240, 44));
+    resetCounter.setBounds(292, 486, 44, 44);
+    resetCounter.setVisible(!compact);
+    face.repaint();
+}
+
+void EliyaEditor::resized() {
+    face.setTransform(juce::AffineTransform::scale((float) getWidth() / (float) face.getWidth()));
+    proc.state.state.setProperty(compact ? "uiWidthCompact" : "uiWidthFull", getWidth(), nullptr);
+}
+
+void EliyaEditor::setScaleChoice(int choice) {
+    if (choice < 1 || choice > 4) return;
+    const int w = compact ? compactW : fullW, h = compact ? compactH : fullH, base = compact ? compactBase : fullBase;
+    double width = base * (choice == 1 ? 0.75 : choice == 2 ? 0.9 : 1.0);
+    auto area = juce::Rectangle<int>(0, 0, 1920, 1040);
+    if (auto* d = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()) area = d->userArea;
+    const double fit = juce::jmin((double) area.getWidth() - 40, (double) (area.getHeight() - 110) * w / h);   // room for the host title bar
+    if (choice == 4) width = fit;
+    proc.state.state.setProperty("uiScale", choice, nullptr);
+    scale.setSelectedId(choice, juce::dontSendNotification);
+    setSize(juce::roundToInt(width), juce::roundToInt(width * h / w));
+}
+
+void EliyaEditor::setCompactView(bool c) {
+    const int choice = scale.getSelectedId();
+    proc.state.state.setProperty("uiCompact", c, nullptr);
+    compact = c;
+    const int w = compact ? compactW : fullW, h = compact ? compactH : fullH;
+    const int saved = (int) proc.state.state.getProperty(compact ? "uiWidthCompact" : "uiWidthFull", compact ? compactBase : fullBase);
+    getConstrainer()->setFixedAspectRatio((double) w / h);
+    setResizeLimits(w * 2 / 5, h * 2 / 5, 2600, 2600);
+    layout();
+    if (choice > 0) setScaleChoice(choice);
+    else setSize(saved, juce::roundToInt((double) saved * h / w));
+    resized();
+}
+
+void EliyaEditor::setNormal(const char* id, float v) {
     auto* q = proc.state.getParameter(id);
-    q->beginChangeGesture();
-    q->setValueNotifyingHost(juce::jlimit(0.0f, 1.0f, v));
-    q->endChangeGesture();
+    q->beginChangeGesture(); q->setValueNotifyingHost(juce::jlimit(0.0f, 1.0f, v)); q->endChangeGesture();
 }
+void EliyaEditor::setPlain(const char* id, float plain) { setNormal(id, proc.state.getParameter(id)->convertTo0to1(plain)); }
 
-float Deck::prop(const juce::String& name, float fallback) const {
-    return (float) (double) proc.state.state.getProperty(name, (double) fallback);
-}
-
-void Deck::switchAB() {
-    const int from = (int) prop("uiAB", 0), to = 1 - from;
-    for (auto* id : paramIds) setProp("uiAB" + juce::String(from) + id, getNormal(id));
-    setProp("uiAB", to);
-    for (auto* id : paramIds)
-        setNormal(id, prop("uiAB" + juce::String(to) + id, getNormal(id)));
-    repaint();
-}
-
-void Deck::stepPreset(int delta) {
-    const int i = ((int) prop("uiPreset", 0) + delta + numPresets) % numPresets;
+void EliyaEditor::stepPreset(int delta) {
+    const int i = ((int) proc.state.state.getProperty("uiPreset", 0) + delta + numPresets) % numPresets;
     const auto& pr = presets[i];
-    setProp("uiPreset", i);
-    auto set = [this](const char* id, float plain) { setNormal(id, proc.state.getParameter(id)->convertTo0to1(plain)); };
-    set("link", 1); set("monitor", 1); set("echoMode", 0); set("drivePreset", 0); set("tapeEqEnabled", 0); set("listen", 0); set("adaptAmount", 0);
-    set("inL", pr.in); set("inR", pr.in); set("speed", pr.speed); set("tape", pr.tape);
-    set("outLink", 1); set("out", pr.out); set("bias", 0); set("sat", 0); set("mix", pr.mix); set("hiss", pr.hiss); set("wow", pr.wow);
-    repaint();
+    proc.state.state.setProperty("uiPreset", i, nullptr);
+    for (const char* id : { "echoMode", "drivePreset", "tapeEqEnabled", "listen", "adaptAmount", "bias", "sat", "drive", "reelTouch", "tapeStop", "bypass" })
+        setPlain(id, 0);
+    setPlain("link", 1); setPlain("monitor", 1); setPlain("outLink", 1);
+    setPlain("inL", pr.in); setPlain("inR", pr.in); setPlain("speed", pr.speed); setPlain("tape", pr.tape);
+    setPlain("out", pr.out); setPlain("outR", pr.out); setPlain("mix", pr.mix); setPlain("hiss", pr.hiss); setPlain("wow", pr.wow);
+    setPlain("satMode", pr.satMode);
+    face.repaint();
 }
 
-void Deck::timerCallback() {
-    const int mode = (int) transport.getValue();
+void EliyaEditor::switchAB() {
+    auto& tree = proc.state.state;
+    const int from = (int) tree.getProperty("uiAB", 0), to = 1 - from;
+    for (auto* id : abIds) tree.setProperty("uiAB" + juce::String(from) + id, proc.state.getParameter(id)->getValue(), nullptr);
+    tree.setProperty("uiAB", to, nullptr);
+    for (auto* id : abIds)
+        setNormal(id, (float) (double) tree.getProperty("uiAB" + juce::String(to) + id, (double) proc.state.getParameter(id)->getValue()));
+    face.repaint();
+}
+
+void EliyaEditor::timerCallback() {
     const float base = 0.11f / (float) (1 << (int) param("speed"));
-    const float step = mode == stop ? 0.0f : mode == forward ? base * proc.reelRate.load() : mode == rewind ? -0.45f : 0.45f;
-    angleL += step;
-    angleR += step * 1.22f;
+    const float step = base * (param("tapeStop") > 0.5f ? 0.0f : proc.reelRate.load());
+    angleL += step; angleR += step * 1.22f;
     counter = std::fmod(counter + step * 0.25 + 10000.0, 10000.0);
-    levelL = proc.vuL.load();
-    levelR = proc.vuR.load();
 
-    const bool linked = param("link") > 0.5f;
-    if (inR.isEnabled() == linked) inR.setEnabled(!linked);
-    const bool outsLinked = param("outLink") > 0.5f;
-    if (outR.isEnabled() == outsLinked) { outR.setEnabled(!outsLinked); repaint(box(1957, 1158, 100, 40).toNearestInt()); }
-
-    if (step != 0.0f) for (float x : { 884.0f, 1691.0f }) repaint(box(x, 500, 560, 580).toNearestInt());
-    for (float x : { 1078.0f, 1500.0f }) repaint(box(x, 1060, 340, 190).toNearestInt());
-    repaint(box(497, 666, 170, 60).toNearestInt());
-    repaint(box(1288, 82, 420, 50).toNearestInt());
-    repaint(box(1988, 82, 70, 46).toNearestInt());
+    const bool linked = param("link") > 0.5f, outsLinked = param("outLink") > 0.5f;
+    const bool echoOn = param("echoMode") > 0.5f, eq = param("tapeEqEnabled") > 0.5f, touch = param("reelTouch") > 0.5f;
+    const bool synced = param("syncDivision") > 0.5f;
+    for (auto& [id, comp] : byId) {                        // dim what has no effect right now
+        bool idle = false;
+        if (id == "inR") { comp->setEnabled(!linked); idle = linked; }
+        if (id == "outR") { comp->setEnabled(!outsLinked); idle = outsLinked; }
+        if (id == "syncDivision" || id == "feedback" || id == "echoWear" || id == "echoMix" || id == "echoLowCut" || id == "echoHighCut") idle = !echoOn;
+        if (id == "delayTimeMs") idle = !echoOn || synced;
+        if (id == "tapeEqLow" || id == "tapeEqHigh") idle = !eq;
+        if (id == "varispeedRatio" || id == "pitchDriftCents") idle = !touch;
+        comp->setAlpha(idle ? 0.45f : 1.0f);
+    }
+    reelPadL.repaint(); reelPadR.repaint();
+    face.repaint();
 }
 
-void Deck::paintMeter(juce::Graphics& g, juce::Rectangle<float> face, float db) {
-    g.setGradientFill({ juce::Colour(0xfffff3cc), face.getCentreX(), face.getY(),
-                        juce::Colour(0xffe3cfa4), face.getX(), face.getBottom(), true });
-    g.fillRect(face);
-    const juce::Point<float> pivot { face.getCentreX(), face.getBottom() + 28 };
-    auto angleFor = [](float v) {                            // linear in voltage, like a VU movement
+void EliyaEditor::paintMeter(juce::Graphics& g, juce::Rectangle<float> r, float db, const juce::String& name) {
+    g.setColour(juce::Colour(0xff0e0e0f)); g.fillRoundedRectangle(r.expanded(7), 8.0f);
+    g.setGradientFill({ juce::Colour(0xfffff1c6), r.getCentreX(), r.getBottom(), juce::Colour(0xffdfc595), r.getX(), r.getY(), true });
+    g.fillRect(r);
+    const float R = r.getWidth() * 0.46f;
+    const juce::Point<float> pivot { r.getCentreX(), r.getBottom() - r.getHeight() * 0.08f };
+    auto angleFor = [](float v) {
         const float n = juce::jlimit(0.0f, 1.0f, (juce::Decibels::decibelsToGain(v) - 0.1f) / (1.4125f - 0.1f));
-        return juce::jmap(n, -0.82f, 0.82f);
+        return juce::jmap(n, -0.85f, 0.85f);
     };
     juce::Path arc, hot;
-    arc.addCentredArc(pivot.x, pivot.y, 138, 138, 0, angleFor(-20), angleFor(0), true);
-    hot.addCentredArc(pivot.x, pivot.y, 138, 138, 0, angleFor(0), angleFor(3), true);
-    g.setColour(ink); g.strokePath(arc, juce::PathStrokeType(2.5f));
-    g.setColour(red); g.strokePath(hot, juce::PathStrokeType(9.0f));
-    g.setFont(font(23.0f));
-    for (int v : { -20, -10, -7, -5, -3, -1, 0, 1, 2, 3 }) {
+    arc.addCentredArc(pivot.x, pivot.y, R, R, 0, angleFor(-20), angleFor(0), true);
+    hot.addCentredArc(pivot.x, pivot.y, R, R, 0, angleFor(0), angleFor(3), true);
+    g.setColour(ink); g.strokePath(arc, juce::PathStrokeType(2.0f));
+    g.setColour(juce::Colour(0xffb3261c)); g.strokePath(hot, juce::PathStrokeType(6.0f));
+    g.setFont(font(r.getWidth() * 0.085f));
+    for (int v : { -20, -10, -5, 0, 3 }) {
         const float a = angleFor((float) v);
-        g.setColour(v > 0 ? red : ink);
-        g.drawLine({ pivot.getPointOnCircumference(138, a), pivot.getPointOnCircumference(151, a) }, 2.5f);
-        const float r = (v == 1 || v == -1) ? 161.0f : 168.0f;
-        g.drawText((v > 0 ? "+" : "") + juce::String(v),
-                   juce::Rectangle<float>(42, 22).withCentre(pivot.getPointOnCircumference(r, a)), juce::Justification::centred);
+        g.setColour(v > 0 ? juce::Colour(0xffb3261c) : ink);
+        g.drawLine({ pivot.getPointOnCircumference(R, a), pivot.getPointOnCircumference(R * 1.09f, a) }, 2.0f);
+        g.drawText((v > 0 ? "+" : "") + juce::String(v), juce::Rectangle<float>(40, 20).withCentre(pivot.getPointOnCircumference(R * 1.24f, a)), juce::Justification::centred);
     }
-    g.setColour(ink); g.setFont(font(24.0f));
-    g.drawText("VU / LEVEL", face.withTrimmedTop(100).withHeight(30), juce::Justification::centred);
-    {
-        juce::Graphics::ScopedSaveState save(g);
-        g.reduceClipRegion(face.toNearestInt());
-        g.drawLine({ pivot, pivot.getPointOnCircumference(160, angleFor(db)) }, 3.5f);
-    }
-    juce::Path cap;
-    cap.addCentredArc(pivot.x, face.getBottom(), 40, 19, 0, -juce::MathConstants<float>::halfPi, juce::MathConstants<float>::halfPi, true);
-    cap.closeSubPath(); g.fillPath(cap);
-    g.setGradientFill({ juce::Colours::black.withAlpha(0.22f), 0, face.getY(), juce::Colours::transparentBlack, 0, face.getY() + 22, false });
-    g.fillRect(face.withHeight(22));                          // bezel shadow
+    g.setColour(ink); g.setFont(font(r.getWidth() * 0.1f, true));
+    g.drawText(name, r.withTrimmedTop(r.getHeight() * 0.56f).withHeight(24), juce::Justification::centred);
+    g.drawLine({ pivot, pivot.getPointOnCircumference(R * 1.13f, angleFor(db)) }, 2.5f);
+    g.fillEllipse(juce::Rectangle<float>(16, 16).withCentre(pivot));
 }
 
-void Deck::paint(juce::Graphics& g) {
+void EliyaEditor::paintEqGraph(juce::Graphics& g, juce::Rectangle<float> r) {
+    g.setColour(juce::Colour(0xff0e0e0f)); g.fillRoundedRectangle(r, 6.0f);
+    auto x = [&](double f) { return r.getX() + r.getWidth() * (float) (std::log(f / 20.0) / std::log(1000.0)); };
+    const bool on = param("tapeEqEnabled") > 0.5f;
+    const float lo = on ? x(param("tapeEqLow")) : r.getX(), hi = on ? x(juce::jmax(param("tapeEqHigh"), param("tapeEqLow") * 1.5f)) : r.getRight();
+    g.setColour(gold.withAlpha(on ? 0.45f : 0.2f)); g.fillRect(juce::Rectangle<float>(lo, r.getY() + 10, hi - lo, r.getHeight() - 34));
+    g.setColour(cream.withAlpha(0.7f)); g.setFont(font(17.0f));
+    for (auto f : { 100.0, 1000.0, 10000.0 }) {
+        g.drawVerticalLine((int) x(f), r.getY() + 6, r.getBottom() - 22);
+        g.drawText(f < 1000 ? juce::String((int) f) : juce::String((int) f / 1000) + "k", juce::Rectangle<float>(50, 18).withCentre({ x(f), r.getBottom() - 11 }), juce::Justification::centred);
+    }
+    g.setColour(juce::Colour(0xffffd27d)); g.setFont(font(18.0f, true));
+    g.drawText("SATURATED BAND", r.withTrimmedTop(12).withHeight(22), juce::Justification::centred);
+}
+
+void EliyaEditor::paintStatus(juce::Graphics& g, juce::Rectangle<int> r) {
+    const auto a = proc.adaptParams();
+    juce::String s = "Pick instrument and style, press LISTEN while audio plays";
+    if (a.lock) s = "Locked: Listen will not change anything";
+    else if (proc.applying()) s = "Setting input, drive, saturation, bias, output";
+    else if (a.listen) s = a.continuous ? "Listening continuously" : "Listening " + juce::String((int) (proc.analyzer().progress() * 100)) + "% (play audio)";
+    else if (proc.analyzer().get().valid) s = "Done. Input measured " + juce::String(proc.analyzer().get().rmsDb, 1) + " dB";
+    g.setColour(cream); g.setFont(font(20.0f));
+    g.drawFittedText(s, r, juce::Justification::centred, 3);
+}
+
+void EliyaEditor::paintFace(juce::Graphics& g) {
     g.setImageResamplingQuality(juce::Graphics::highResamplingQuality);
-    g.drawImageAt(plate, 0, 0);
+    g.fillAll(juce::Colour(0xff19191a));
+    if (compact) paintCompact(g); else paintFull(g);
 
-    g.setColour(juce::Colour(0xff6a4434));                    // tape from packs to rollers
-    g.drawLine({ at(776, 570), at(937, 750) }, 4.5f);
-    g.drawLine({ at(1808, 574), at(1640, 752) }, 4.5f);
-    auto reelAt = [&](const juce::Image& img, float cx, float angle) {
-        const float half = (float) img.getWidth() / 2.0f;
-        const auto c = at(cx, 411);
-        g.drawImageTransformed(img, juce::AffineTransform::rotation(angle, half, half).translated(c.x - half, c.y - half));
+    // top bar, shared
+    const int w = face.getWidth();
+    g.setColour(juce::Colour(0xff111112)); g.fillRect(0, 0, w, barH);
+    g.setColour(cream); g.setFont(font(compact ? 30.0f : 38.0f, true));
+    g.drawText("ELIYA 377", 22, 0, 260, barH, juce::Justification::centredLeft);
+    const auto name = compact ? juce::Rectangle<int>(296, 12, 338, 40) : juce::Rectangle<int>(700, 10, 480, 44);
+    g.setColour(juce::Colour(0xff222224)); g.fillRoundedRectangle(name.toFloat(), 6.0f);
+    g.setColour(cream); g.setFont(font(23.0f));
+    g.drawText(presets[juce::jlimit(0, numPresets - 1, (int) proc.state.state.getProperty("uiPreset", 0))].name, name, juce::Justification::centred);
+    g.setColour(gold); g.setFont(font(22.0f, true));
+    g.drawText((int) proc.state.state.getProperty("uiAB", 0) ? "B" : "A", compact ? 796 : 1390, 0, 40, barH, juce::Justification::centredLeft);
+}
+
+void EliyaEditor::paintFull(juce::Graphics& g) {
+    g.drawImageAt(brushed, 0, barH + 10);
+    g.setColour(juce::Colour(0xff222223)); g.fillRect(0, 740, fullW, fullH - 740);
+    g.setColour(juce::Colour(0xffb9b7b2)); g.fillRect(0, 736, fullW, 7);
+    for (int x : { 0, fullW - 46 }) g.drawImage(wood, x, barH, 46, fullH - barH, 0, 0, wood.getWidth(), wood.getHeight());
+    {
+        juce::Graphics::ScopedSaveState save(g);
+        g.addTransform(juce::AffineTransform::rotation(juce::MathConstants<float>::halfPi));      // grain runs sideways on the rails
+        g.drawImage(wood, barH, -fullW, 20, fullW, 0, 0, wood.getWidth(), wood.getHeight());
+        g.drawImage(wood, fullH - 20, -fullW, 20, fullW, 0, 0, wood.getWidth(), wood.getHeight());
+    }
+    auto screw = [&g](float x, float y) {
+        g.setGradientFill({ juce::Colour(0xffeeede8), x - 12, y - 12, juce::Colour(0xff66645f), x + 12, y + 12, false });
+        g.fillEllipse(x - 14, y - 14, 28, 28);
+        g.setColour(ink); g.drawLine(x - 7, y - 7, x + 7, y + 7, 3.5f); g.drawLine(x - 7, y + 7, x + 7, y - 7, 3.5f);
     };
-    reelAt(reelL, 884, angleL);
-    reelAt(reelR, 1691, angleR);
+    screw(80, 118); screw(990, 118); screw(1750, 118); screw(2220, 708); screw(80, 765); screw(2220, 765);
 
-    paintMeter(g, { 916.0f - ox, 981.0f - oy, 324.0f, 158.0f }, levelL);
-    paintMeter(g, { 1338.0f - ox, 981.0f - oy, 324.0f, 158.0f }, levelR);
+    // tape path, reels, head cover
+    g.setColour(juce::Colour(0xff6a4434));
+    g.drawLine(470, 480, 668, 640, 5.0f); g.drawLine(1520, 470, 1312, 640, 5.0f);
+    auto reel = [&](const juce::Image& img, float cx, float angle) {
+        const float s = 470.0f / (float) img.getWidth(), half = (float) img.getWidth() / 2.0f;
+        g.drawImageTransformed(img, juce::AffineTransform::rotation(angle, half, half).scaled(s).translated(cx - half * s, 330 - half * s));
+    };
+    reel(reelL, 560, angleL); reel(reelR, 1420, angleR);
+    for (float x : { 668.0f, 1312.0f }) Look::cap(g, { x, 642.0f }, 40.0f, 0.0f);
+    const juce::Rectangle<float> head(716, 590, 548, 136);
+    g.setColour(juce::Colour(0xffe4e2dd)); g.fillRoundedRectangle(head.expanded(9), 14.0f);
+    g.setGradientFill({ juce::Colour(0xff39393b), 716, 590, juce::Colour(0xff121213), 716, 726, false });
+    g.fillRoundedRectangle(head, 10.0f);
+    g.setColour(cream); g.setFont(juce::Font(juce::FontOptions(juce::Font::getDefaultSerifFontName(), 58.0f, juce::Font::bold)));
+    g.drawText("ELIYA 377", head.withHeight(76).translated(0, 10), juce::Justification::centred);
+    g.setFont(font(22.0f)); g.drawText("THREE HEAD STEREO TAPE MACHINE & ECHO", head.withTrimmedTop(86).withHeight(30), juce::Justification::centred);
 
-    // counter digits
+    // counter
     const int n = (int) counter;
+    g.setColour(juce::Colour(0xff1c1c1d)); g.fillRoundedRectangle(74, 470, 276, 76, 8.0f);
     for (int i = 0, div = 1000; i < 4; ++i, div /= 10) {
-        const auto cell = box(447.0f + 33.7f * (float) i, 666, 31, 40);
-        g.setColour(juce::Colour(0xff111111)); g.fillRect(cell);
-        g.setColour(juce::Colour(0xfff0efe9)); g.setFont(font(38.0f));
+        const juce::Rectangle<float> cell(90 + 47.0f * (float) i, 482, 42, 52);
+        g.setColour(juce::Colour(0xff050505)); g.fillRect(cell);
+        g.setColour(cream); g.setFont(font(44.0f));
         g.drawText(juce::String((n / div) % 10), cell, juce::Justification::centred);
     }
 
-    g.setColour(juce::Colour(0xff1b1b1c));                    // preset name
-    g.fillRect(box(1288, 82, 400, 34));
-    g.setColour(cream); g.setFont(font(27.0f));
-    g.drawText(presets[juce::jlimit(0, numPresets - 1, (int) prop("uiPreset", 0))].name, box(1288, 82, 400, 34), juce::Justification::centred);
-    g.setColour(juce::Colour(0xff252526)); g.fillRect(box(1988, 82, 56, 30));
-    const bool isB = prop("uiAB", 0) > 0.5f;
-    g.setColour(cream); g.setFont(font(27.0f, true));
-    g.drawText(isB ? "a/B" : "A/b", box(1988, 82, 60, 32), juce::Justification::centred);
-
-    g.setFont(font(22.0f));                                   // scale ends: the real ranges
-    for (float x : { 501.0f, 729.0f }) {
-        g.drawText("-24", box(x - 58, 1137, 64, 26), juce::Justification::centred);
-        g.drawText("+24", box(x + 64, 1137, 64, 26), juce::Justification::centred);
-    }
-    for (float x : { 505.0f, 732.0f, 1843.0f, 2071.0f }) g.drawText("dB", box(x - 2, 1156, 50, 26), juce::Justification::centred);
-    g.drawText("0%", box(2019, 1331, 60, 26), juce::Justification::centred);
-    g.drawText("200%", box(2133, 1331, 72, 26), juce::Justification::centred);
-
-    const auto lk = box(1957, 1158, 88, 30);                  // output link
-    g.setColour(param("outLink") > 0.5f ? juce::Colour(0xff6b5a32) : juce::Colour(0xff2a2a2b)); g.fillRoundedRectangle(lk, 5.0f);
-    g.setColour(cream); g.setFont(font(20.0f)); g.drawText("LINK", lk, juce::Justification::centred);
-
-    g.setColour(ink); g.setFont(font(24.0f, true));           // transport legend
-    const char* names[] = { "STOP", "FWD", "REW", "FF" };
-    const float angles[] = { -48.0f, -16.0f, 16.0f, 48.0f };
-    const auto hub = at(2018, 792);
-    for (int i = 0; i < 4; ++i) {
-        g.fillEllipse(juce::Rectangle<float>(9, 9).withCentre(hub.getPointOnCircumference(104.0f, rad(angles[i]))));
-        g.drawText(names[i], juce::Rectangle<float>(74, 26).withCentre(hub.getPointOnCircumference(136.0f, rad(angles[i]))), juce::Justification::centred);
-    }
-}
-
-Reel377Editor::Reel377Editor(Reel377Processor& p) : AudioProcessorEditor(p), deck(p), panel(p), eqPanel(p) {
-    addAndMakeVisible(face);
-    face.addAndMakeVisible(deck);
-    face.addAndMakeVisible(panel);
-    face.addChildComponent(eqPanel);
-    face.setSize(artW, artH + StudioPanel::height);
-    deck.setTopLeftPosition(0, 0);
-    panel.setBounds(0, artH, artW, StudioPanel::height);
-    eqPanel.setBounds(artW / 2 - 480, artH - 330, 960, 300);
-    eqPanel.setVisible((bool) p.state.state.getProperty("TapeEqOpen", false));
-    panel.onTapeEqOpen = [this, &p] {
-        eqPanel.setVisible(!eqPanel.isVisible());
-        p.state.state.setProperty("TapeEqOpen", eqPanel.isVisible(), nullptr);
+    // section boxes
+    auto section = [&](juce::Rectangle<int> r, const char* title, bool light) {
+        g.setColour(light ? juce::Colour(0xff26262a) : juce::Colour(0xff29292b)); g.fillRoundedRectangle(r.toFloat(), 12.0f);
+        g.setColour(light ? juce::Colour(0xff5b5953) : juce::Colour(0xff6a6760)); g.drawRoundedRectangle(r.toFloat(), 12.0f, 2.0f);
+        g.setColour(gold); g.setFont(font(23.0f, true));
+        g.drawText(title, r.withY(r.getY() + 2).withHeight(26), juce::Justification::centred);
     };
-    const int h = artH + StudioPanel::height;
-    setResizable(true, true);
-    setResizeLimits(780, 780 * h / artW, 2106, h);
-    getConstrainer()->setFixedAspectRatio((double) artW / h);
-    setSize(960, 960 * h / artW);
+    section({ 62, 770, 562, 610 }, "TAPE", false);
+    section({ 632, 770, 544, 610 }, "TAPE DELAY / ECHO", false);
+    section({ 1584, 770, 428, 610 }, "ADAPTIVE PROFILES & LISTEN", false);
+    section({ 2022, 770, 210, 610 }, "REEL", false);
+    section({ 1796, 108, 434, 420 }, "TAPE EQ (BAND SPLIT)", true);
+    g.setColour(juce::Colour(0xe6222224)); g.fillRoundedRectangle(250, 586, 306, 144, 10.0f);   // backing for the speed list
+    paintEqGraph(g, { 1814, 334, 398, 178 });
+    paintMeter(g, { 1200, 800, 174, 180 }, proc.vuL.load(), "L");
+    paintMeter(g, { 1388, 800, 174, 180 }, proc.vuR.load(), "R");
+    paintStatus(g, { 1592, 1328, 412, 50 });
+
+    for (auto& c : cells) {                                  // control names
+        const auto r = c.full.withHeight(28);
+        const bool silver = c.full.getY() < 740 && c.group != 2;
+        g.setColour(silver ? ink : cream); g.setFont(font(c.name.length() > 14 ? 18.0f : 21.0f, true));
+        g.drawFittedText(c.name, r, juce::Justification::centred, 1, 0.75f);
+    }
 }
 
-void Reel377Editor::resized() {
-    face.setTransform(juce::AffineTransform::scale((float) getWidth() / artW));
+void EliyaEditor::paintCompact(juce::Graphics& g) {
+    static const juce::uint32 tint[5] = { 0xff2b2b2d, 0xff2a2f33, 0xff33302a, 0xff2c322c, 0xff322c31 };
+    for (auto& c : cells) {
+        const auto r = c.compact.reduced(3, 2);
+        g.setColour(juce::Colour(tint[c.group])); g.fillRoundedRectangle(r.toFloat(), 9.0f);
+        g.setColour(c.group == 0 ? cream : c.group == 2 ? gold : juce::Colour(0xffcfe3d6));
+        static const char* const prefix[5] = { "", "ECHO ", "EQ ", "", "" };
+        const juce::String title = c.group == 1 && c.name.startsWith("ECHO") ? c.name : juce::String(prefix[c.group]) + c.name;
+        g.setFont(font(19.0f, true));
+        g.drawFittedText(title, r.withHeight(28), juce::Justification::centred, 1, 0.7f);
+    }
+    const int y = barH + 8 + 4 * 168;
+    g.setColour(cream); g.setFont(font(19.0f, true));
+    g.drawText("SCRATCH / NUDGE", 4 + 5 * 149, y, 298, 30, juce::Justification::centred);
+    paintMeter(g, { 8.0f * 149 + 16, barH + 8 + 168.0f + 30, 122, 118 }, proc.vuL.load(), "L");
+    paintMeter(g, { 9.0f * 149 + 16, barH + 8 + 168.0f + 30, 122, 118 }, proc.vuR.load(), "R");
+    paintStatus(g, { 4 + 7 * 149, y + 20, 3 * 149, 130 });
 }

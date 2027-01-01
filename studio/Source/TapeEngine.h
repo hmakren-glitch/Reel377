@@ -31,6 +31,7 @@ struct Params {
     double wetTrim = 1.0;  // tape path only, used to level-compensate added drive
     bool tapeEq = false;   // only the eqLo..eqHi band reaches the saturator
     double eqLo = 120.0, eqHi = 6000.0;
+    int satMode = 0;       // 0 TC-377 Warm (= v1), 1 Tape Drive, 2 Soft Tube, 3 Hard/Console, 4 Crisp 80s
 };
 
 struct Smoother {
@@ -164,7 +165,7 @@ public:
     }
     void reset() {
         os.reset(); dry.reset(); line.reset();
-        for (auto* f : { &pre, &de, &lp, &hp, &bump, &dc, &biasEq }) f->reset();
+        for (auto* f : { &pre, &de, &lp, &hp, &bump, &dc, &biasEq, &air }) f->reset();
         prevX = prevBand = 0; low = env = 0;
         for (auto* f : { &xLo, &xHi, &apHi }) f->reset();
     }
@@ -175,8 +176,22 @@ public:
     }
     void setCrossover(double fsOs, double lo, double hi) { xLo.set(fsOs, lo); xHi.set(fsOs, hi); apHi.set(fsOs, hi); }
     void resetCrossover() { xLo.reset(); xHi.reset(); apHi.reset(); prevBand = prevX; }
+    // Saturation characters (design choices, not measurements of specific devices).
+    // Every curve has unity gain for small signals, so switching does not jump in level.
+    static double curve(int mode, double x, double a, double b) {
+        switch (mode) {
+            case 1: return shape(x, 1.9 * a, b);                         // Tape Drive: earlier, denser
+            case 2: return shape(x, 0.9 * a, b + 0.4);                    // Soft Tube: even harmonics
+            case 3: {                                                     // Hard/Console: clean, then a firm knee
+                const double k = 0.7 * a, u = std::clamp(k * x, -1.5, 1.5);
+                return (u - 4.0 * u * u * u / 27.0) / k;
+            }
+            case 4: return shape(x, 0.6 * a, 0.02);                      // Crisp 80s: more headroom
+            default: return shape(x, a, b);
+        }
+    }
     // Hysteresis, bias kink and record saturation.
-    static double record(double r, double& prev, double drive, double bias, double sat) {
+    double record(double r, double& prev, double drive, double bias, double sat) const {
         const double slope = (r - prev) * 20.0;                  // crude hysteresis: lag by direction
         prev = r;
         r -= 0.006 * (1.0 + 4.0 * sat) * std::tanh(slope) * std::min(1.0, std::abs(r) * 8.0);
@@ -186,7 +201,9 @@ public:
             r = (r - d * knee * std::tanh(r / knee)) / (1.0 - 0.5 * d);
         }
         const double dr = drive * (1.0 + 2.0 * sat) * (1.0 + 0.5 * under - 0.3 * over); // saturation point
-        return shape(r, dr, std::max(0.0, 0.03 + 0.05 * bias));  // even harmonics
+        const double b = std::max(0.0, 0.03 + 0.05 * bias);        // even harmonics
+        const double y = curve(mode, r, dr, b);
+        return modeFade > 0 ? y + modeFade * (curve(oldMode, r, dr, b) - y) : y;
     }
     void setVoicing(double fsOs, int speed, int tape) {
         const double tau = kEqTau[speed], t2 = tau / (tape ? 3.5 : 4.0);
@@ -220,17 +237,20 @@ public:
             double y = de.process(sum);
             y = lp.process(hp.process(bump.process(y)));
             y = biasEq.process(y);
+            if (airDb > 0) y = air.process(y);
             low += split * (y - low);                         // level-dependent treble loss
             const double hf = y - low;
             env += (std::abs(hf) > env ? 0.25 : release) * (std::abs(hf) - env);
-            const double k = (4.0 * sat + 3.0 * std::max(0.0, bias)) * hfAllowed;
+            const double k = (4.0 * sat + 3.0 * std::max(0.0, bias)) * hfAllowed * (1.0 - 0.25 * airDb);   // Crisp keeps its top
             y -= hf * (1.0 - 1.0 / (1.0 + k * env));
             s = dc.process(preamp + tapeMix * (y - preamp));
         }
         return os.downsample(up);
     }
     Oversampler os; Delay dry, line;
-    Biquad pre, de, lp, hp, bump, dc, biasEq;
+    Biquad pre, de, lp, hp, bump, dc, biasEq, air;
+    int mode = 0, oldMode = 0;
+    double modeFade = 0, airDb = 0;
     LR4 xLo, xHi, apHi;
     double prevX = 0, prevBand = 0, low = 0, env = 0, split = 0, release = 0;
 };
@@ -254,6 +274,7 @@ public:
         for (auto& c : ch) c.reset();
         phase.fill(0); noise1 = noise2 = mod = 0; vu = { 0, 0 }; rng = 0x1234567u;
         control = 0; eqBias = 99; first = true; setLo = setHi = -1; eqWas = false;
+        satMode = -1; modeFade = 0;
     }
     int getLatency() const { return latency; }
     float vuDb(int c) const { return (float) (20 * std::log10(std::max(1e-6, vu[(size_t) c] / (kRefPeak * 2 / kPi)))); }
@@ -268,6 +289,9 @@ public:
         mix.target = p.mix; hiss.target = p.hiss; wow.target = p.wow;
         monitor.target = p.tapeMonitor ? 1.0 : 0.0;
         drive.target = kDrive[p.tape];
+        const int wanted = std::clamp(p.satMode, 0, 4);
+        if (satMode < 0) { satMode = oldMode = wanted; modeFade = 0; for (auto& c : ch) applyMode(c); }
+        else if (wanted != satMode && modeFade <= 0) { oldMode = satMode; satMode = wanted; modeFade = 1.0; }
         if (p.speed != speed || p.tape != tape) {
             speed = p.speed; tape = p.tape;
             for (auto& c : ch) c.setVoicing(fs * kOS, speed, tape);
@@ -296,6 +320,8 @@ public:
                     for (auto& c : ch) c.setBiasEq(fs * kOS, speed, eqBias);
                 }
             }
+            if (modeFade > 0) modeFade = std::max(0.0, modeFade - 1.0 / (0.02 * fs));
+            for (auto& c : ch) applyMode(c);
             const double biasNow = std::abs(bs) < 1e-4 ? 0.0 : bs;
             const double wt = wetTrim.next();
             double em = eqOn.next(), lo = eqLo.next(), hi = eqHi.next();
@@ -333,6 +359,14 @@ public:
     }
 
 private:
+    void applyMode(Channel& c) {
+        c.mode = satMode; c.oldMode = oldMode; c.modeFade = modeFade;
+        const double air = 3.5 * ((satMode == 4 ? 1.0 - modeFade : 0.0) + (oldMode == 4 ? modeFade : 0.0));
+        if (std::abs(air - c.airDb) > 0.05 || (air == 0 && c.airDb != 0)) {
+            c.airDb = air;
+            c.air.highShelf(fs * kOS, 5000.0, air);
+        }
+    }
     std::array<Smoother*, 12> smoothers() { return { &wetTrim, &gL, &gR, &gOut, &gOutR, &mix, &hiss, &wow, &monitor, &drive, &bias, &sat }; }
     double whiteNoise() {
         rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
@@ -371,6 +405,8 @@ private:
     Smoother wetTrim, eqOn, eqLo, eqHi;
     double setLo = -1, setHi = -1;
     bool eqWas = false;
+    int satMode = -1, oldMode = 0;
+    double modeFade = 0;
     Smoother gL, gR, gOut, gOutR, mix, hiss, wow, monitor, drive, bias, sat;
     double bypassMix = 0, bypassTarget = 0, bypassStep = 0, eqBias = 99;
     int control = 0;

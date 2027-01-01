@@ -148,26 +148,31 @@ struct AdaptParams {
     double amount = 0.5;
 };
 struct Measurement { float rmsDb = -18, crestDb = 12, tiltDb = -9; bool valid = false; };
-struct Offsets { double driveDb = 0, sat = 0, bias = 0; };
+
+// What Listen writes into the tape controls. Nothing here touches echo, Tape EQ, mix or speed.
+struct Calibration { double inDb = 0, outDb = 0, driveDb = 0, sat = 0, bias = 0; };   // sat/bias in -1..1
 
 // A profile sets the direction; the measurement calibrates it to this channel.
-inline Offsets profileOffsets(const AdaptParams& p, const Measurement& m) {
+inline Calibration calibrate(const AdaptParams& p, const Measurement& m) {
     static constexpr double inst[6][4] = {   // target RMS dBFS, sat, bias, expected tilt dB
         { -18, 0.20, 0.00, -9 }, { -21, 0.05, 0.10, -10 }, { -20, 0.12, 0.00, -7 },
-        { -16, 0.40, 0.05, -9 }, { -17, 0.30, 0.15, -8 }, { -20, 0.10, 0.00, -9 } };
+        { -17, 0.40, 0.05, -9 }, { -17, 0.30, 0.15, -8 }, { -20, 0.08, 0.00, -9 } };
     static constexpr double sty[5][3] = {    // drive dB, sat, bias
-        { 1, 0.00, -0.10 }, { 2, 0.15, 0.00 }, { -2, -0.05, 0.10 }, { 1, 0.10, -0.20 }, { -1, 0.10, 0.35 } };
-    Offsets o;
-    if (!m.valid) return o;
+        { 0, 0.00, -0.08 }, { 3, 0.12, 0.00 }, { -2, -0.05, 0.08 }, { 1, 0.08, -0.15 }, { -1, 0.08, 0.25 } };
+    Calibration c;
+    if (!m.valid) return c;
     const auto& i = inst[std::clamp(p.instrument, 0, 5)];
     const auto& s = sty[std::clamp(p.style, 0, 4)];
     const double k = std::clamp(p.amount, 0.0, 1.0);
-    double drive = std::clamp(i[0] + s[0] - (double) m.rmsDb, -12.0, 12.0);
-    drive -= std::max(0.0, (double) m.crestDb - 18.0) * 0.3;        // leave room for transients
-    o.driveDb = k * drive;
-    o.sat = k * std::max(0.0, i[1] + s[1]);
-    o.bias = k * std::clamp(i[2] + s[2] + std::clamp(((double) m.tiltDb - i[3]) / 12.0, -0.5, 0.5), -1.0, 1.0);
-    return o;
+    const double peak = (double) m.rmsDb + (double) m.crestDb;
+    double gain = std::clamp(i[0] - (double) m.rmsDb, -12.0, 12.0);
+    gain = std::max(-12.0, std::min(gain, -3.0 - peak));             // never push peaks above -3 dBFS
+    c.inDb = k * gain;
+    c.outDb = -c.inDb;                                               // same loudness in the mix
+    c.driveDb = k * s[0];
+    c.sat = k * std::clamp(i[1] + s[1], 0.0, 1.0);
+    c.bias = k * std::clamp(i[2] + s[2] + std::clamp(((double) m.tiltDb - i[3]) / 24.0, -0.2, 0.2), -1.0, 1.0);
+    return c;
 }
 
 class Analyzer {
@@ -199,16 +204,18 @@ public:
             crest = (float) (20 * std::log10(std::max(1e-9, peak) / std::sqrt(mean)));
             tilt = (float) (10 * std::log10(std::max(1e-12, high / sum)));
             valid = true;
+            ++serial;
         }
     }
     double progress() const { return std::min(1.0, count / (4.0 * fs)); }
     Measurement get() const { return { rms.load(), crest.load(), tilt.load(), valid.load() }; }
-    void put(const Measurement& m) { rms = m.rmsDb; crest = m.crestDb; tilt = m.tiltDb; valid = m.valid; }
+    int resultCount() const { return serial.load(); }
 private:
     double fs = 48000, a = 0, lp = 0, sum = 0, high = 0, count = 0, peak = 0;
     bool wasListening = false;
     std::atomic<float> rms { -18 }, crest { 12 }, tilt { -9 };
     std::atomic<bool> valid { false };
+    std::atomic<int> serial { 0 };
 };
 
 // ---------------------------------------------------------------- The whole chain
@@ -218,6 +225,7 @@ struct StudioParams {
     SpeedParams speed;
     AdaptParams adapt;
     int drivePreset = 0;     // 0 off, 1 clean tape, 2 guitar distortion
+    double driveDb = 0;      // extra record level, mostly level compensated
 };
 
 class StudioEngine {
@@ -227,7 +235,7 @@ public:
         fs = rate;
         tape.prepare(fs); echo.prepare(fs); speed.prepare(fs); analyzer.prepare(fs);
         for (auto* s : { &outL, &outR }) s->prepare(fs, 0.02);
-        for (auto* s : { &drive, &sat, &bias }) s->prepare(fs, 0.25);
+        drive.prepare(fs, 0.05);
         for (auto& d : dry) d.prepare(tape.getLatency() + 8);
         step = 1.0 / (0.01 * fs);
         reset();
@@ -248,29 +256,26 @@ public:
     }
 
     Analyzer analyzer;
+    int recoveries = 0;
 
 private:
     template <typename Sample>
     void chunk(const StudioParams& p, Sample* left, Sample* right, int n) {
         double l[kChunk], r[kChunk];
         for (int i = 0; i < n; ++i) {
-            l[i] = std::isfinite((double) left[i]) ? (double) left[i] : 0.0;
-            r[i] = right && std::isfinite((double) right[i]) ? (double) right[i] : 0.0;
+            l[i] = safe((double) left[i]);
+            r[i] = right ? safe((double) right[i]) : 0.0;
         }
         double* rp = right ? r : nullptr;
         analyzer.process(l, rp, n, p.adapt);
 
-        const Offsets o = profileOffsets(p.adapt, analyzer.get());
-        drive.target = o.driveDb; sat.target = o.sat; bias.target = o.bias;
-        if (first) { drive.snap(o.driveDb); sat.snap(o.sat); bias.snap(o.bias); }
-        for (int i = 0; i < n; ++i) { drive.next(); sat.next(); bias.next(); }
-        auto settle = [](Smoother& s) { if (std::abs(s.v - s.target) < 1e-4) s.v = s.target; };
-        settle(drive); settle(sat); settle(bias);
+        drive.target = p.driveDb;
+        if (first) drive.snap(p.driveDb);
+        for (int i = 0; i < n; ++i) drive.next();
+        if (std::abs(drive.v - drive.target) < 1e-4) drive.v = drive.target;
 
         Params t = p.tape;
-        double db = drive.v, comp = -drive.v;
-        t.sat = std::clamp(t.sat + sat.v, 0.0, 1.0);
-        t.bias = std::clamp(t.bias + bias.v, -1.0, 1.0);
+        double db = drive.v, comp = -0.85 * drive.v;
         if (p.drivePreset == 1) { t.sat = 0; db -= 6; comp += 6; }
         if (p.drivePreset == 2) { t.sat = 1; db += 18; comp -= 14; }
         if (db != 0) { const double g = std::pow(10.0, db / 20); t.inGainL *= g; t.inGainR *= g; }
@@ -304,14 +309,22 @@ private:
             left[i] = (Sample) finish(l[i], gl, dl[i]);
             if (right) right[i] = (Sample) finish(r[i], gr, dr[i]);
         }
+        bool broken = false;                          // never hand NaN/Inf to the host, and recover
+        for (int i = 0; i < n; ++i)
+            if (!std::isfinite((double) left[i]) || (right && !std::isfinite((double) right[i]))) broken = true;
+        if (broken) {
+            for (int i = 0; i < n; ++i) { left[i] = 0; if (right) right[i] = 0; }
+            reset(); ++recoveries;
+        }
     }
 
+    static double safe(double x) { return std::isfinite(x) ? std::clamp(x, -16.0, 16.0) : 0.0; }   // +24 dBFS
     double fs = 48000, bypass = 0, step = 0;
     bool first = true;
     Engine tape;
     Echo echo;
     Varispeed speed;
-    Smoother outL, outR, drive, sat, bias;
+    Smoother outL, outR, drive;
     std::array<Delay, 2> dry;
 };
 

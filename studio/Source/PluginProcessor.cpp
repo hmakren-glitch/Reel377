@@ -3,7 +3,7 @@
 
 using APVTS = juce::AudioProcessorValueTreeState;
 
-APVTS::ParameterLayout Reel377Processor::layout() {
+APVTS::ParameterLayout EliyaProcessor::layout() {
     using F = juce::AudioParameterFloat; using C = juce::AudioParameterChoice; using B = juce::AudioParameterBool;
     APVTS::ParameterLayout l;
     auto id = [](const char* s) { return juce::ParameterID { s, 1 }; };
@@ -62,6 +62,12 @@ APVTS::ParameterLayout Reel377Processor::layout() {
     num("varispeedRatio", "Varispeed", -1, 2, 0.001f, 1, "x");
     num("pitchDriftCents", "Pitch Drift", 0, 50, 0.1f, 0, "ct");
     num("reelReturnMs", "Reel Return", 50, 3000, 1, 400, "ms", 500);
+    // ---- Eliya 377, appended at the end ----
+    l.add(std::make_unique<C>(juce::ParameterID { "satMode", 3 }, "Saturation Mode",
+                              juce::StringArray { "TC-377 Warm", "Tape Drive", "Soft Tube", "Hard/Console", "Crisp 80s" }, 0));
+    l.add(std::make_unique<F>(juce::ParameterID { "drive", 3 }, "Drive", juce::NormalisableRange<float>(-12, 18, 0.1f), 0.0f,
+                              juce::AudioParameterFloatAttributes().withLabel("dB")));
+    l.add(std::make_unique<B>(juce::ParameterID { "tapeStop", 3 }, "Pause (Tape Stop)", false));
     return l;
 }
 
@@ -69,17 +75,19 @@ static const char* const kIds[] = {
     "inL", "inR", "link", "speed", "tape", "monitor", "out", "mix", "hiss", "wow", "bias", "sat", "outR", "outLink", "bypass",
     "echoMode", "delayTimeMs", "syncDivision", "feedback", "echoWear", "echoMix", "echoLowCut", "echoHighCut",
     "tapeEqEnabled", "tapeEqLow", "tapeEqHigh", "instrument", "style", "drivePreset", "listen", "listenMode",
-    "adaptAmount", "adaptLock", "reelTouch", "varispeedRatio", "pitchDriftCents", "reelReturnMs" };
-static_assert(std::size(kIds) == Reel377Processor::numParams);
+    "adaptAmount", "adaptLock", "reelTouch", "varispeedRatio", "pitchDriftCents", "reelReturnMs",
+    "satMode", "drive", "tapeStop" };
+static_assert(std::size(kIds) == EliyaProcessor::numParams);
 
-Reel377Processor::Reel377Processor()
+EliyaProcessor::EliyaProcessor()
     : AudioProcessor(BusesProperties().withInput("Input", juce::AudioChannelSet::stereo(), true)
                                       .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
-      state(*this, nullptr, "Reel377Studio", layout()) {
+      state(*this, nullptr, "Eliya377", layout()) {
     for (size_t i = 0; i < std::size(kIds); ++i) raw[i] = state.getRawParameterValue(kIds[i]);
+    startTimerHz(30);
 }
 
-studio::StudioParams Reel377Processor::readParams(double bpm) const {
+studio::StudioParams EliyaProcessor::readParams(double bpm) const {
     auto v = [this](int i) { return (double) raw[(size_t) i]->load(); };
     studio::StudioParams s;
     auto& p = s.tape;
@@ -107,27 +115,33 @@ studio::StudioParams Reel377Processor::readParams(double bpm) const {
     s.adapt.instrument = (int) v(26); s.adapt.style = (int) v(27);
     s.drivePreset = (int) v(28);
     s.adapt.listen = v(29) > 0.5; s.adapt.continuous = v(30) > 0.5; s.adapt.amount = v(31) / 100.0; s.adapt.lock = v(32) > 0.5;
-    s.speed.on = v(33) > 0.5; s.speed.ratio = v(34); s.speed.driftCents = v(35); s.speed.returnMs = v(36);
+    const bool touch = v(33) > 0.5, stop = v(39) > 0.5;
+    s.speed.on = touch || stop;
+    s.speed.ratio = stop ? 0.0 : touch ? v(34) : 1.0;
+    s.speed.driftCents = touch && !stop ? v(35) : 0.0;
+    s.speed.returnMs = v(36);
+    p.satMode = (int) v(37); s.driveDb = v(38);
     return s;
 }
 
-void Reel377Processor::prepareToPlay(double sampleRate, int) {
+void EliyaProcessor::prepareToPlay(double sampleRate, int) {
     engine.prepare(sampleRate);
     setLatencySamples(engine.getLatency());
 }
 
-bool Reel377Processor::isBusesLayoutSupported(const BusesLayout& l) const {
+bool EliyaProcessor::isBusesLayoutSupported(const BusesLayout& l) const {
     const auto out = l.getMainOutputChannelSet();
     return out == l.getMainInputChannelSet()
         && (out == juce::AudioChannelSet::mono() || out == juce::AudioChannelSet::stereo());
 }
 
-void Reel377Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) {
+void EliyaProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) {
     juce::ScopedNoDenormals noDenormals;
     double bpm = 120.0;
     if (auto* head = getPlayHead())
         if (auto pos = head->getPosition())
             if (auto tempo = pos->getBpm()) bpm = *tempo;
+    if (buffer.getNumChannels() == 0 || buffer.getNumSamples() == 0) return;
     const bool stereo = buffer.getNumChannels() > 1;
     engine.process(readParams(bpm), buffer.getWritePointer(0), stereo ? buffer.getWritePointer(1) : nullptr, buffer.getNumSamples());
     vuL = engine.vuDb(0);
@@ -135,30 +149,52 @@ void Reel377Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Midi
     reelRate = (float) engine.reelRate();
 }
 
-// The Listen result travels with the project, so a saved song sounds the same when reopened.
-void Reel377Processor::getStateInformation(juce::MemoryBlock& data) {
-    auto tree = state.copyState();
-    const auto m = engine.analyzer.get();
-    tree.setProperty("measValid", m.valid, nullptr);
-    tree.setProperty("measRms", m.rmsDb, nullptr);
-    tree.setProperty("measCrest", m.crestDb, nullptr);
-    tree.setProperty("measTilt", m.tiltDb, nullptr);
-    if (auto xml = tree.createXml()) copyXmlToBinary(*xml, data);
-}
-
-void Reel377Processor::setStateInformation(const void* data, int size) {
-    if (auto xml = getXmlFromBinary(data, size))
-        if (xml->hasTagName(state.state.getType())) {
-            auto tree = juce::ValueTree::fromXml(*xml);
-            studio::Measurement m;
-            m.valid = (int) tree.getProperty("measValid", 0) != 0;
-            m.rmsDb = (float) (double) tree.getProperty("measRms", -18.0);
-            m.crestDb = (float) (double) tree.getProperty("measCrest", 12.0);
-            m.tiltDb = (float) (double) tree.getProperty("measTilt", -9.0);
-            engine.analyzer.put(m);
-            state.replaceState(tree);
+// Listen runs on the message thread: it writes ordinary, automatable parameters, so the
+// knobs show exactly what changed. Lock blocks it. Echo, Tape EQ, mix and speed are never written.
+void EliyaProcessor::timerCallback() {
+    ++ticks;
+    const auto a = adaptParams();
+    if (rampSteps > 0) {
+        --rampSteps;
+        const float t = 1.0f - (float) rampSteps / 15.0f;
+        for (auto& r : ramp) {
+            if (!a.lock) r.param->setValueNotifyingHost(r.from + (r.to - r.from) * t);
+            if (rampSteps == 0) r.param->endChangeGesture();
         }
+        return;
+    }
+    const int result = engine.analyzer.resultCount();
+    if (!a.listen) { usedResult = result; return; }
+    if (a.lock || result == usedResult || (a.continuous && ticks % 90 != 0)) return;
+    usedResult = result;
+    startCalibration(studio::calibrate(a, engine.analyzer.get()));
+    if (!a.continuous) {                                  // capture is one-shot
+        auto* listen = state.getParameter("listen");
+        listen->beginChangeGesture(); listen->setValueNotifyingHost(0.0f); listen->endChangeGesture();
+    }
 }
 
-juce::AudioProcessorEditor* Reel377Processor::createEditor() { return new Reel377Editor(*this); }
-juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new Reel377Processor(); }
+void EliyaProcessor::startCalibration(const studio::Calibration& c) {
+    ramp.clear();
+    auto add = [this](const char* id, double plain) {
+        auto* q = state.getParameter(id);
+        const float to = q->convertTo0to1((float) plain);
+        if (std::abs(to - q->getValue()) > 0.004f) ramp.push_back({ q, q->getValue(), to });
+    };
+    add("inL", c.inDb); add("inR", c.inDb); add("out", c.outDb); add("outR", c.outDb);
+    add("drive", c.driveDb); add("sat", 100.0 * c.sat); add("bias", 100.0 * c.bias);
+    for (auto& r : ramp) r.param->beginChangeGesture();
+    rampSteps = ramp.empty() ? 0 : 15;                    // half a second
+}
+
+void EliyaProcessor::getStateInformation(juce::MemoryBlock& data) {
+    if (auto xml = state.copyState().createXml()) copyXmlToBinary(*xml, data);
+}
+
+void EliyaProcessor::setStateInformation(const void* data, int size) {
+    if (auto xml = getXmlFromBinary(data, size))
+        if (xml->hasTagName(state.state.getType())) state.replaceState(juce::ValueTree::fromXml(*xml));
+}
+
+juce::AudioProcessorEditor* EliyaProcessor::createEditor() { return new EliyaEditor(*this); }
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new EliyaProcessor(); }
