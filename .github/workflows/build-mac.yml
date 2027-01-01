@@ -18,6 +18,34 @@ jobs:
           codesign --force --deep -s - out/Reel377.vst3
           codesign --force --deep -s - out/Reel377.component
           ditto -c -k out Reel377-mac.zip
+      - name: Diagnose the built plugin
+        run: |
+          set +e
+          note() { # title, file
+            body=$(tail -n 30 "$2" | cut -c1-220 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::notice title=$1::$body"
+          }
+          mkdir -p /tmp/t ~/Library/Audio/Plug-Ins/VST3 ~/Library/Audio/Plug-Ins/Components
+          ditto -x -k Reel377-mac.zip /tmp/t
+          {
+            ls /tmp/t
+            for b in /tmp/t/Reel377.vst3 /tmp/t/Reel377.component; do
+              echo "== $b"; lipo -archs "$b/Contents/MacOS/Reel377"
+              otool -l "$b/Contents/MacOS/Reel377" | grep -m2 minos
+              codesign --verify --deep --strict "$b" && echo "signature OK"
+              ditto "$b" ~/Library/Audio/Plug-Ins/$([[ $b == *.vst3 ]] && echo VST3 || echo Components)/$(basename "$b")
+            done
+          } > /tmp/bundle.log 2>&1
+          note bundle /tmp/bundle.log
+          killall -9 AudioComponentRegistrar; sleep 5
+          auval -v aufx R377 Hmst > /tmp/auval.log 2>&1; echo "auval exit $?" >> /tmp/auval.log
+          grep -iE "error|fail|warn|PASS|SUCCEEDED|exit" /tmp/auval.log > /tmp/auval.short
+          note auval /tmp/auval.short
+          curl -sSL -o /tmp/pv.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_macOS.zip
+          ditto -x -k /tmp/pv.zip /tmp/pv
+          /tmp/pv/pluginval.app/Contents/MacOS/pluginval --strictness-level 5 --skip-gui-tests --validate ~/Library/Audio/Plug-Ins/VST3/Reel377.vst3 > /tmp/pv.log 2>&1
+          echo "pluginval exit $?" >> /tmp/pv.log
+          note pluginval /tmp/pv.log
       - uses: actions/upload-artifact@v4
         with:
           name: Reel377-mac
