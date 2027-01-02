@@ -72,6 +72,12 @@ APVTS::ParameterLayout EliyaProcessor::layout() {
                               juce::StringArray { "TC-377 Classic", "Dirty / Lo-Fi", "Master Studio", "Vintage Console" }, 0));
     l.add(std::make_unique<F>(juce::ParameterID { "lowMid", 4 }, "Low-Mid Beef", juce::NormalisableRange<float>(0, 12, 0.1f), 0.0f,
                               juce::AudioParameterFloatAttributes().withLabel("dB")));
+    // ---- Eliya Tape 2.3, appended at the end ----
+    l.add(std::make_unique<C>(juce::ParameterID { "msMode", 5 }, "M/S Mode", juce::StringArray { "Stereo", "Mid", "Side" }, 0));
+    l.add(std::make_unique<B>(juce::ParameterID { "autoGain", 5 }, "Auto Gain", false));
+    juce::StringArray names;
+    for (auto& p : factory::presets()) names.add(p.name);
+    l.add(std::make_unique<C>(juce::ParameterID { "factoryPreset", 5 }, "Factory Preset", names, 0));
     return l;
 }
 
@@ -80,7 +86,7 @@ static const char* const kIds[] = {
     "echoMode", "delayTimeMs", "syncDivision", "feedback", "echoWear", "echoMix", "echoLowCut", "echoHighCut",
     "tapeEqEnabled", "tapeEqLow", "tapeEqHigh", "instrument", "style", "drivePreset", "listen", "listenMode",
     "adaptAmount", "adaptLock", "reelTouch", "varispeedRatio", "pitchDriftCents", "reelReturnMs",
-    "satMode", "drive", "tapeStop", "machine", "lowMid" };
+    "satMode", "drive", "tapeStop", "machine", "lowMid", "msMode", "autoGain", "factoryPreset" };
 static_assert(std::size(kIds) == EliyaProcessor::numParams);
 
 EliyaProcessor::EliyaProcessor()
@@ -130,8 +136,8 @@ studio::StudioParams EliyaProcessor::readParams(double bpm) const {
 }
 
 void EliyaProcessor::prepareToPlay(double sampleRate, int) {
-    engine.prepare(sampleRate);
-    setLatencySamples(engine.getLatency());
+    chain.prepare(sampleRate);
+    setLatencySamples(chain.getLatency());
 }
 
 bool EliyaProcessor::isBusesLayoutSupported(const BusesLayout& l) const {
@@ -148,16 +154,19 @@ void EliyaProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBu
             if (auto tempo = pos->getBpm()) bpm = *tempo;
     if (buffer.getNumChannels() == 0 || buffer.getNumSamples() == 0) return;
     const bool stereo = buffer.getNumChannels() > 1;
-    engine.process(readParams(bpm), buffer.getWritePointer(0), stereo ? buffer.getWritePointer(1) : nullptr, buffer.getNumSamples());
-    vuL = engine.vuDb(0);
-    vuR = engine.vuDb(stereo ? 1 : 0);
-    reelRate = (float) engine.reelRate();
+    chain.process(readParams(bpm), (int) raw[42]->load(), raw[43]->load() > 0.5f,
+                  buffer.getWritePointer(0), stereo ? buffer.getWritePointer(1) : nullptr, buffer.getNumSamples());
+    vuL = chain.engine.vuDb(0);
+    vuR = chain.engine.vuDb(stereo ? 1 : 0);
+    reelRate = (float) chain.engine.reelRate();
 }
 
 // Listen runs on the message thread: it writes ordinary, automatable parameters, so the
 // knobs show exactly what changed. Lock blocks it. Echo, Tape EQ, mix and speed are never written.
 void EliyaProcessor::timerCallback() {
     ++ticks;
+    const int preset = (int) raw[44]->load(), last = shownPreset.load();
+    if (last >= 0 && preset != last) { shownPreset = preset; applyPreset(preset); }
     const auto a = adaptParams();
     if (rampSteps > 0) {
         --rampSteps;
@@ -169,14 +178,29 @@ void EliyaProcessor::timerCallback() {
         }
         return;
     }
-    const int result = engine.analyzer.resultCount();
+    const int result = chain.engine.analyzer.resultCount();
     if (!a.listen) { usedResult = result; return; }
     if (a.lock || result == usedResult || (a.continuous && ticks % 90 != 0)) return;
     usedResult = result;
-    startCalibration(studio::calibrate(a, engine.analyzer.get()));
+    startCalibration(studio::calibrate(a, chain.engine.analyzer.get()));
     if (!a.continuous) {                                  // capture is one-shot
         auto* listen = state.getParameter("listen");
         listen->beginChangeGesture(); listen->setValueNotifyingHost(0.0f); listen->endChangeGesture();
+    }
+}
+
+void EliyaProcessor::applyPreset(int index) {
+    const auto& list = factory::presets();
+    const auto& pr = list[(size_t) juce::jlimit(0, (int) list.size() - 1, index)];
+    for (auto& r : ramp) r.param->endChangeGesture();           // a running Listen gives way
+    ramp.clear(); rampSteps = 0; changed.clear();
+    for (const char* id : factory::kReset) {
+        auto* q = state.getParameter(id);
+        float to = q->getDefaultValue();
+        for (auto& v : pr.set)
+            if (juce::String(v.first) == id) to = q->convertTo0to1(v.second);
+        if (std::abs(to - q->getValue()) < 1e-6f) continue;
+        q->beginChangeGesture(); q->setValueNotifyingHost(to); q->endChangeGesture();
     }
 }
 
@@ -211,7 +235,11 @@ void EliyaProcessor::getStateInformation(juce::MemoryBlock& data) {
 
 void EliyaProcessor::setStateInformation(const void* data, int size) {
     if (auto xml = getXmlFromBinary(data, size))
-        if (xml->hasTagName(state.state.getType())) state.replaceState(juce::ValueTree::fromXml(*xml));
+        if (xml->hasTagName(state.state.getType())) {
+            shownPreset = -1;                          // restoring is not "choosing a preset"
+            state.replaceState(juce::ValueTree::fromXml(*xml));
+            shownPreset = (int) raw[44]->load();
+        }
 }
 
 juce::AudioProcessorEditor* EliyaProcessor::createEditor() { return new EliyaEditor(*this); }

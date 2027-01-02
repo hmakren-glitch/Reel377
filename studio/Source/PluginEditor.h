@@ -98,13 +98,14 @@ private:
 // Any parameter shown as a switch or a selector. Positions for the full view are in face pixels.
 class Choice : public juce::Component, public juce::SettableTooltipClient {
 public:
-    enum Style { lamp, lever, selector };
+    enum Style { lamp, lever, selector, toggle3 };
     struct Art {
         juce::Point<float> knob;  float radius = 0;      // selector knob, or lever centre
         juce::Rectangle<float> list;                     // selector rows
         juce::Point<float> first, second;                // lever labels (top, bottom)
         int upValue = 1;                                 // lever position that points up
         bool silver = false;
+        juce::String inside;                             // text on a lamp button
     };
     Choice(juce::AudioProcessorValueTreeState& s, const juce::String& i, Style st, juce::StringArray names = {})
         : state(s), id(i), style(st), items(names.isEmpty() ? s.getParameter(i)->getAllValueStrings() : names),
@@ -121,15 +122,22 @@ public:
             r = juce::Rectangle<float>(52, 120).withCentre(art.knob)
                     .getUnion(juce::Rectangle<float>(100, 30).withCentre(art.first))
                     .getUnion(juce::Rectangle<float>(100, 30).withCentre(art.second));
+        else if (style == toggle3) r = { art.knob.x - 46.0f, art.knob.y - 53.0f, 240.0f, 106.0f };
         else r = juce::Rectangle<float>(art.radius * 2.6f, art.radius * 2.6f).withCentre(art.knob).getUnion(art.list);
         return r.getSmallestIntegerContainer();
     }
     void setCompact(bool c) { compact = c; repaint(); }
     int index() const { return value; }
     void choose(int v) { att.setValueAsCompleteGesture((float) juce::jlimit(0, count() - 1, v)); }
-    void click() { choose(style == selector ? (value + 1) % count() : 1 - value); }
+    void click() { choose(style == selector || style == toggle3 ? (value + 1) % count() : 1 - value); }
     void mouseDown(const juce::MouseEvent& e) override {
         if (e.mods.isPopupMenu()) { hostMenu(*this, state, id); return; }
+        if (style == toggle3) {                          // a label picks it; the lever steps through
+            const auto q = e.position + getPosition().toFloat();
+            if (!compact && q.x > art.knob.x + 50) choose((int) ((q.y - (art.knob.y - 51.0f)) / 34.0f));
+            else click();
+            return;
+        }
         if (style != selector) { choose(1 - value); return; }
         if (compact) {
             juce::PopupMenu m;
@@ -172,11 +180,57 @@ private:
         g.drawLine({ c, tip }, h * 0.22f);
         g.fillEllipse(juce::Rectangle<float>(h * 0.28f, h * 0.28f).withCentre(tip));
     }
+    static void toggle(juce::Graphics& g, juce::Point<float> c, float h, int at) {   // three-way metal toggle
+        const juce::Rectangle<float> slot = juce::Rectangle<float>(h * 0.34f, h).withCentre(c);
+        g.setGradientFill({ juce::Colour(0xfff4f3ee), slot.getX(), slot.getY(), juce::Colour(0xff77746d), slot.getRight(), slot.getBottom(), false });
+        g.fillRoundedRectangle(slot.expanded(4), slot.getWidth() * 0.6f);
+        g.setColour(juce::Colour(0xff121213)); g.fillRoundedRectangle(slot, slot.getWidth() * 0.5f);
+        const auto tip = c.translated(0, h * 0.40f * (float) (at - 1));
+        g.setColour(juce::Colours::black.withAlpha(0.35f)); g.fillEllipse(juce::Rectangle<float>(h * 0.34f, h * 0.34f).withCentre(tip.translated(5, 7)));
+        g.setGradientFill({ juce::Colour(0xfff6f5f1), tip.x - h * 0.15f, tip.y - h * 0.15f, juce::Colour(0xff6d6a63), tip.x + h * 0.15f, tip.y + h * 0.15f, false });
+        g.fillEllipse(juce::Rectangle<float>(h * 0.34f, h * 0.34f).withCentre(tip));
+    }
+    // The reference picture: a metal bat toggle on a hex nut, then a three-position slot with lamps.
+    void bigToggle(juce::Graphics& g, juce::Point<float> c, int at) {
+        g.setColour(juce::Colours::black.withAlpha(0.4f)); g.fillEllipse(juce::Rectangle<float>(82, 82).withCentre(c.translated(4, 8)));
+        g.setGradientFill({ juce::Colour(0xffe9e7e0), c.x - 30, c.y - 30, juce::Colour(0xff4d4a45), c.x + 32, c.y + 32, false });
+        g.fillEllipse(juce::Rectangle<float>(80, 80).withCentre(c));
+        juce::Path nut;
+        nut.addPolygon(c, 6, 32.0f, 0.26f);
+        g.setGradientFill({ juce::Colour(0xff8f8c85), c.x - 24, c.y - 24, juce::Colour(0xffd9d6ce), c.x + 24, c.y + 24, false });
+        g.fillPath(nut);
+        g.setColour(juce::Colour(0xff1a1a1b)); g.fillEllipse(juce::Rectangle<float>(34, 34).withCentre(c));
+        const auto tip = c.translated(0, 34.0f * (float) (at - 1));
+        g.setColour(juce::Colours::black.withAlpha(0.35f)); g.drawLine({ c.translated(6, 9), tip.translated(8, 12) }, 20.0f);
+        g.setGradientFill({ juce::Colour(0xfff6f5f1), c.x - 10, c.y, juce::Colour(0xff6d6a63), c.x + 12, c.y, false });
+        g.drawLine({ c, tip }, 19.0f);
+        g.fillEllipse(juce::Rectangle<float>(27, 27).withCentre(tip));
+        const juce::Rectangle<float> slot(c.x + 62, c.y - 34, 18, 68);
+        g.setColour(juce::Colour(0xff0f0f10)); g.fillRoundedRectangle(slot, 9);
+        g.setColour(juce::Colour(0xff77746d)); g.drawRoundedRectangle(slot, 9, 1.5f);
+        g.setColour(juce::Colour(0xffd6d3cb)); g.fillEllipse(juce::Rectangle<float>(16, 16).withCentre({ slot.getCentreX(), c.y + 25.0f * (float) (at - 1) }));
+        for (int i = 0; i < count(); ++i) {
+            const float y = c.y + 34.0f * (float) (i - 1);
+            if (i == value) { g.setColour(gold.withAlpha(0.35f)); g.fillEllipse(juce::Rectangle<float>(20, 20).withCentre({ c.x + 94, y })); }
+            g.setColour(i == value ? gold : juce::Colour(0xff55524c));
+            g.fillEllipse(juce::Rectangle<float>(10, 10).withCentre({ c.x + 94, y }));
+            g.setColour(i == value ? cream : cream.withAlpha(0.7f)); g.setFont(font(23.0f, i == value));
+            g.drawText(items[i], juce::Rectangle<float>(c.x + 108, y - 15, 92, 30), juce::Justification::centredLeft);
+        }
+    }
     void paintFull(juce::Graphics& g) {
         const auto o = getPosition().toFloat();
         const auto& look = static_cast<Look&>(getLookAndFeel());
         const auto c = art.knob - o;
-        if (style == lamp) { lampBody(g, juce::Rectangle<float>(96, 96).withCentre(c), value > 0); return; }
+        if (style == lamp) {
+            lampBody(g, juce::Rectangle<float>(96, 96).withCentre(c), value > 0);
+            if (art.inside.isNotEmpty()) {
+                g.setColour(ink); g.setFont(font(21.0f, true));
+                g.drawText(value > 0 ? art.inside : juce::String("OFF"), juce::Rectangle<float>(92, 30).withCentre(c), juce::Justification::centred);
+            }
+            return;
+        }
+        if (style == toggle3) { bigToggle(g, c, value); return; }
         if (style == lever) {
             stick(g, c, art.silver ? 92.0f : art.knob.x > 2300 ? 44.0f : 56.0f, value == art.upValue);
             for (int v = 0; v < 2; ++v) {
@@ -203,6 +257,9 @@ private:
         if (style == lamp) {
             const float side = juce::jmin(w, h) * 0.60f;
             lampBody(g, juce::Rectangle<float>(side, side).withCentre(b.getCentre().translated(0, -h * 0.1f)), value > 0);
+            plate(g, items[value], b.withTrimmedTop(h * 0.76f));
+        } else if (style == toggle3) {
+            toggle(g, b.getCentre().translated(0, -h * 0.12f), h * 0.42f, value);
             plate(g, items[value], b.withTrimmedTop(h * 0.76f));
         } else if (style == lever) {
             stick(g, b.getCentre().translated(0, -h * 0.12f), h * 0.42f, value == art.upValue);

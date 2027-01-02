@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Eliya377 VERSION 2.2.0 LANGUAGES C CXX)
+project(Eliya377 VERSION 2.3.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -12,12 +12,12 @@ FetchContent_MakeAvailable(JUCE)
 
 # Separate product: its own name and plugin code, so it loads next to v1 (R377).
 juce_add_plugin(Eliya377
-    PRODUCT_NAME "Eliya 377"
-    PLUGIN_NAME "Eliya 377"
+    PRODUCT_NAME "Eliya Tape"
+    PLUGIN_NAME "Eliya Tape"
     COMPANY_NAME "HomeStudio"
     PLUGIN_MANUFACTURER_CODE Hmst
-    PLUGIN_CODE E377
-    BUNDLE_ID com.homestudio.eliya377
+    PLUGIN_CODE ETap
+    BUNDLE_ID com.homestudio.eliyatape
     FORMATS VST3 Standalone
     VST3_CATEGORIES Fx Distortion Delay
     IS_SYNTH FALSE
@@ -38,3 +38,5 @@ target_link_libraries(Eliya377
 enable_testing()
 add_executable(Eliya377Tests Tests/test_studio.cpp)
 add_test(NAME dsp COMMAND Eliya377Tests)
+add_executable(EliyaTapeTests Tests/test_tape.cpp)
+add_test(NAME tape COMMAND EliyaTapeTests)

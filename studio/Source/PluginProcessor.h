@@ -1,22 +1,23 @@
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
-#include "StudioDsp.h"
+#include "Extras.h"
+#include "Presets.h"
 
 class EliyaProcessor final : public juce::AudioProcessor, private juce::Timer {
 public:
-    static constexpr int numParams = 42;
+    static constexpr int numParams = 45;
     EliyaProcessor();
     ~EliyaProcessor() override { stopTimer(); }
     void prepareToPlay(double sampleRate, int) override;
     void releaseResources() override {}
-    void reset() override { engine.reset(); }
+    void reset() override { chain.reset(); }
     bool isBusesLayoutSupported(const BusesLayout&) const override;
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     juce::AudioProcessorParameter* getBypassParameter() const override { return state.getParameter("bypass"); }
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
-    const juce::String getName() const override { return "Eliya 377"; }
+    const juce::String getName() const override { return "Eliya Tape"; }
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
     double getTailLengthSeconds() const override { return raw[15]->load() > 0.5f ? 12.0 : 0.1; }
@@ -30,7 +31,7 @@ public:
 
     juce::AudioProcessorValueTreeState state;
     std::atomic<float> vuL { -60.0f }, vuR { -60.0f }, reelRate { 1.0f };
-    const studio::Analyzer& analyzer() const { return engine.analyzer; }
+    const studio::Analyzer& analyzer() const { return chain.engine.analyzer; }
     studio::AdaptParams adaptParams() const { return readParams(120.0).adapt; }
     bool applying() const { return rampSteps > 0; }
     // The controls Listen moved last, for the on-screen highlight (message thread).
@@ -40,7 +41,9 @@ public:
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout layout();
     studio::StudioParams readParams(double bpm) const;
-    studio::StudioEngine engine;
+    studio::TapeChain chain;
+    void applyPreset(int);
+    std::atomic<int> shownPreset { 0 };      // -1 while a project is being restored
     void timerCallback() override;
     void startCalibration(const studio::Calibration&);
     static constexpr int kRampSteps = 30;

@@ -11,15 +11,7 @@ constexpr int fullW = 2576, fullH = 1449, compactW = 1500, compactH = 912, barH 
 constexpr int fullBase = 1500, compactBase = 1200;       // window width at 100 %
 const char* const abIds[] = { "inL", "inR", "link", "speed", "tape", "monitor", "out", "mix", "hiss", "wow", "bias", "sat", "outR", "outLink",
     "echoMode", "delayTimeMs", "syncDivision", "feedback", "echoWear", "echoMix", "echoLowCut", "echoHighCut",
-    "tapeEqEnabled", "tapeEqLow", "tapeEqHigh", "instrument", "style", "drivePreset", "adaptAmount", "satMode", "drive", "machine", "lowMid" };
-struct Preset { const char* name; float in, speed, tape, out, mix, hiss, wow, satMode; };
-const Preset presets[] = {
-    { "Default Master Tape",  0.0f, 0, 0,  0.0f, 100,  50, 100, 0 },
-    { "Warm 3.75",            6.0f, 1, 0, -4.0f, 100,  50, 100, 0 },
-    { "Lo-Fi 1.875",          6.0f, 2, 0, -3.0f, 100, 100, 160, 2 },
-    { "Special Tape Clean",  -3.0f, 0, 1,  3.0f, 100,  25,  50, 0 },
-};
-constexpr int numPresets = (int) (sizeof(presets) / sizeof(presets[0]));
+    "tapeEqEnabled", "tapeEqLow", "tapeEqHigh", "instrument", "style", "drivePreset", "adaptAmount", "satMode", "drive", "machine", "lowMid", "msMode" };
 }
 
 EliyaEditor::EliyaEditor(EliyaProcessor& p)
@@ -90,7 +82,15 @@ EliyaEditor::EliyaEditor(EliyaProcessor& p)
     // outputs
     knob("out", "OUTPUT L", 1410, 1178, 46, 1246, 4, 1, 0);
     knob("outR", "OUTPUT R", 1675, 1178, 46, 1246, 5, 1, 0);
-    lamp("outLink", "LINK OUT", { "SPLIT", "LINKED" }, 1544, 1337, 6, 1, 0);
+    lamp("outLink", "LINK OUT", { "SPLIT", "LINKED" }, 1542, 1175, 6, 1, 0);
+    {   // 2.3: loudness match and mid/side, under the right meter
+        auto* ag = new Choice(proc.state, "autoGain", Choice::lamp, { "OFF", "MATCHING" });
+        ag->art.knob = { 1408, 1355 }; ag->art.inside = "ACTIVE";
+        add(ag, "autoGain", "AUTO GAIN", ag->fullBounds(), 5, 4, 1, 0);
+        auto* ms = new Choice(proc.state, "msMode", Choice::toggle3, { "STEREO", "MID", "SIDE" });
+        ms->art.knob = { 1558, 1355 };
+        add(ms, "msMode", "M/S MODE", ms->fullBounds(), 6, 4, 1, 0);
+    }
     // echo
     pick("echoMode", "ECHO MODE", { "OFF", "DELAY", "ECHO" }, { 778, 971 }, 44, { 832, 895, 162, 144 }, false, 0, 2, 1, 1);
     pick("syncDivision", "SYNC", {}, { 1066, 983 }, 44, { 1124, 896, 172, 168 }, false, 1, 2, 1, 1);
@@ -159,7 +159,7 @@ void EliyaEditor::layout() {
     }
     reelPadL.setVisible(!compact); reelPadR.setVisible(!compact);
     reelPadL.setBounds(369, 105, 504, 504); reelPadR.setBounds(1336, 105, 504, 504);
-    strip.setBounds(compact ? juce::Rectangle<int>(4 + 5 * 149, barH + 2 + 4 * 168 + 30, 2 * 149, 130)
+    strip.setBounds(compact ? juce::Rectangle<int>(4 + 7 * 149, barH + 2 + 4 * 168 + 30, 2 * 149, 130)
                             : juce::Rectangle<int>(2280, 1363, 206, 34));
     auto place = [this](juce::Component& c, juce::Rectangle<int> small, juce::Rectangle<int> big) { c.setBounds(compact ? small : big); };
     place(prev, { 250, 14, 40, 42 }, { 716, 13, 54, 45 });
@@ -214,15 +214,8 @@ void EliyaEditor::setNormal(const char* id, float v) {
 void EliyaEditor::setPlain(const char* id, float plain) { setNormal(id, proc.state.getParameter(id)->convertTo0to1(plain)); }
 
 void EliyaEditor::stepPreset(int delta) {
-    const int i = ((int) proc.state.state.getProperty("uiPreset", 0) + delta + numPresets) % numPresets;
-    const auto& pr = presets[i];
-    proc.state.state.setProperty("uiPreset", i, nullptr);
-    for (const char* id : { "echoMode", "drivePreset", "tapeEqEnabled", "listen", "adaptAmount", "bias", "sat", "drive", "reelTouch", "tapeStop", "bypass", "machine", "lowMid" })
-        setPlain(id, 0);
-    setPlain("link", 1); setPlain("monitor", 1); setPlain("outLink", 1);
-    setPlain("inL", pr.in); setPlain("inR", pr.in); setPlain("speed", pr.speed); setPlain("tape", pr.tape);
-    setPlain("out", pr.out); setPlain("outR", pr.out); setPlain("mix", pr.mix); setPlain("hiss", pr.hiss); setPlain("wow", pr.wow);
-    setPlain("satMode", pr.satMode);
+    const int count = (int) factory::presets().size();
+    setPlain("factoryPreset", (float) (((int) param("factoryPreset") + delta + count) % count));   // the processor applies it
     face.repaint();
 }
 
@@ -261,7 +254,7 @@ void EliyaEditor::timerCallback() {
 
     // repaint only what moves: the plate is large
     const juce::String look_ = juce::String(param("tapeEqEnabled")) + juce::String(param("tapeEqLow")) + juce::String(param("tapeEqHigh"))
-        + juce::String((int) proc.state.state.getProperty("uiPreset", 0)) + juce::String((int) proc.state.state.getProperty("uiAB", 0))
+        + juce::String((int) param("factoryPreset")) + juce::String((int) proc.state.state.getProperty("uiAB", 0))
         + juce::String((int) touch);
     const bool glow = !proc.changed.isEmpty() && juce::Time::getMillisecondCounter() - proc.changedAt < 2500;
     if (look_ != lastLook || glow || glowing) { lastLook = look_; glowing = glow; face.repaint(); reelPadL.repaint(); reelPadR.repaint(); return; }
@@ -338,7 +331,7 @@ void EliyaEditor::paintStatus(juce::Graphics& g, juce::Rectangle<int> r) {
     else if (a.listen) s = a.continuous ? "Listening continuously" : "Listening " + juce::String((int) (proc.analyzer().progress() * 100)) + "% (play audio)";
     else if (proc.analyzer().get().valid) s = "Done. Input measured " + juce::String(proc.analyzer().get().rmsDb, 1) + " dB";
     g.setColour(cream); g.setFont(font(21.0f));
-    g.drawFittedText(s, r, juce::Justification::centred, 3, 0.75f);
+    g.drawFittedText(s, r, juce::Justification::centred, compact ? 5 : 3, 0.75f);
 }
 
 // A gold ring around every control Listen just moved.
@@ -366,7 +359,7 @@ void EliyaEditor::paintFace(juce::Graphics& g) {
     const auto name = compact ? juce::Rectangle<int>(296, 14, 338, 42) : juce::Rectangle<int>(785, 13, 534, 45);
     g.setColour(juce::Colour(0xff232325)); g.fillRoundedRectangle(name.toFloat(), 7.0f);
     g.setColour(cream); g.setFont(font(25.0f));
-    g.drawText(presets[juce::jlimit(0, numPresets - 1, (int) proc.state.state.getProperty("uiPreset", 0))].name, name, juce::Justification::centred);
+    g.drawText(factory::presets()[(size_t) juce::jlimit(0, (int) factory::presets().size() - 1, (int) param("factoryPreset"))].name, name, juce::Justification::centred);
 }
 
 void EliyaEditor::paintFull(juce::Graphics& g) {
@@ -403,6 +396,20 @@ void EliyaEditor::paintFull(juce::Graphics& g) {
     panel({ 905, 180, 400, 232 }, "TAPE MACHINE");
     panel({ 975, 424, 260, 184 }, "LOW-MID DRIVE");
 
+    // name and the titles of the 2.3 row
+    const juce::String serif = juce::Font::getDefaultSerifFontName();
+    g.setColour(cream); g.setFont(font(40.0f, true));
+    g.drawText("ELIYA TAPE", juce::Rectangle<int>(26, 8, 300, 56), juce::Justification::centredLeft);
+    g.setFont(juce::Font(juce::FontOptions(serif, 58.0f, juce::Font::bold)));
+    g.drawText("ELIYA TAPE", juce::Rectangle<int>(900, 664, 420, 60), juce::Justification::centred);
+    g.setColour(juce::Colour(0xff6a6760));                    // frame and divider of the output section
+    g.drawRoundedRectangle(1330, 1086, 430, 332, 12.0f, 2.0f);
+    g.drawLine(1489, 1276, 1489, 1404, 2.0f);
+    g.setColour(cream); g.setFont(font(27.0f, true));
+    g.drawText("LINK OUT", juce::Rectangle<int>(1478, 1085, 128, 28), juce::Justification::centred);
+    g.drawText("AUTO GAIN", juce::Rectangle<int>(1340, 1269, 140, 28), juce::Justification::centred);
+    g.drawText("M/S MODE", juce::Rectangle<int>(1520, 1269, 210, 28), juce::Justification::centred);
+
     paintEqGraph(g, { 2030, 364, 448, 190 });
     g.setColour(juce::Colour(0xff1b1b1d)); g.fillRoundedRectangle(1330, 826, 430, 258, 12.0f);
     g.setColour(juce::Colour(0xff6a6760)); g.drawRoundedRectangle(1330, 826, 430, 258, 12.0f, 2.0f);
@@ -415,7 +422,7 @@ void EliyaEditor::paintCompact(juce::Graphics& g) {
     g.fillAll(juce::Colour(0xff19191a));
     g.setColour(juce::Colour(0xff111112)); g.fillRect(0, 0, compactW, barH);
     g.setColour(cream); g.setFont(font(30.0f, true));
-    g.drawText("ELIYA 377", 22, 0, 220, barH, juce::Justification::centredLeft);
+    g.drawText("ELIYA TAPE", 22, 0, 220, barH, juce::Justification::centredLeft);
     static const juce::uint32 tint[5] = { 0xff2b2b2d, 0xff2a2f33, 0xff33302a, 0xff2c322c, 0xff322c31 };
     for (auto& c : cells) {
         const auto r = c.compact.reduced(3, 2);
@@ -428,8 +435,8 @@ void EliyaEditor::paintCompact(juce::Graphics& g) {
     }
     const int y = barH + 2 + 4 * 168;
     g.setColour(cream); g.setFont(font(19.0f, true));
-    g.drawText("SCRATCH / NUDGE", 4 + 5 * 149, y, 298, 30, juce::Justification::centred);
+    g.drawText("SCRATCH / NUDGE", 4 + 7 * 149, y, 298, 30, juce::Justification::centred);
     paintMeter(g, { 8.0f * 149 + 14, barH + 168.0f + 16, 128, 140 }, needleL, "L");
     paintMeter(g, { 9.0f * 149 + 14, barH + 168.0f + 16, 128, 140 }, needleR, "R");
-    paintStatus(g, { 4 + 7 * 149, y + 20, 3 * 149, 130 });
+    paintStatus(g, { 4 + 9 * 149 + 6, y + 20, 137, 130 });
 }

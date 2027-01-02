@@ -1,4 +1,15 @@
-# Eliya 377 גרסה 2.2: דוח בדיקה, צ'קליסט A/B וחזרה ל-v1
+# Eliya Tape גרסה 2.3
+
+## מה חדש ב-2.3
+- **Auto Gain:** משווה את עוצמת היציאה (RMS) לכניסה, עד 18 dB. כפתורי Output ממשיכים לעבוד. בשקט, ב-Pause ובסקראץ' התיקון מוקפא.
+- **M/S Mode:** Stereo / Mid / Side. רק הערוץ שנבחר עובר בטייפ, השני עובר נקי ומיושר בזמן.
+- **13 פריסטים** בפרמטר Factory Preset.
+- **התקנה:** `VST3\Eliya Tape.vst3` אל `C:\Program Files\Common Files\VST3`. מזהה חדש (ETap), ולכן Eliya 377 יכול להישאר לידו ופרויקטים ישנים לא משתנים.
+- **זהות ל-2.2:** קבצי המנוע לא השתנו, ועם Stereo ו-Auto Gain כבוי היציאה זהה דגימה בדגימה למנוע 2.2.
+
+---
+
+# נתונים מגרסה 2.2 (אותו מנוע)
 
 ## מה נבדק, ואיך
 הכל נבדק בסביבת Linux על הקוד המקומי, וב-Windows רק ב-GitHub Actions. **לא נבדק ב-FL Studio ולא בהאזנה.**
@@ -81,9 +92,9 @@ Listen במצב Continuous כותב לפרמטרים שוב ושוב ולכן י
 5. CPU: התבונן במד ה-CPU של FL עם כל אחד לבד.
 
 ## חזרה ל-v1
-v1 לא השתנה. למחיקת Eliya (PowerShell כמנהל):
+v1 לא השתנה. למחיקת Eliya Tape (PowerShell כמנהל):
 
-    Remove-Item -Recurse "C:\Program Files\Common Files\VST3\Eliya 377.vst3"
+    Remove-Item -Recurse "C:\Program Files\Common Files\VST3\Eliya Tape.vst3"
 
 קוד v1: `git checkout v1-baseline`
 
