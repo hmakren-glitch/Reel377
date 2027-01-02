@@ -4,7 +4,7 @@
 
 class EliyaProcessor final : public juce::AudioProcessor, private juce::Timer {
 public:
-    static constexpr int numParams = 40;
+    static constexpr int numParams = 42;
     EliyaProcessor();
     ~EliyaProcessor() override { stopTimer(); }
     void prepareToPlay(double sampleRate, int) override;
@@ -33,6 +33,9 @@ public:
     const studio::Analyzer& analyzer() const { return engine.analyzer; }
     studio::AdaptParams adaptParams() const { return readParams(120.0).adapt; }
     bool applying() const { return rampSteps > 0; }
+    // The controls Listen moved last, for the on-screen highlight (message thread).
+    juce::StringArray changed;
+    juce::uint32 changedAt = 0;
 
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout layout();
@@ -40,6 +43,7 @@ private:
     studio::StudioEngine engine;
     void timerCallback() override;
     void startCalibration(const studio::Calibration&);
+    static constexpr int kRampSteps = 30;
     struct Ramp { juce::RangedAudioParameter* param; float from, to; };
     std::vector<Ramp> ramp;
     int rampSteps = 0, usedResult = 0, ticks = 0;

@@ -59,15 +59,19 @@ APVTS::ParameterLayout EliyaProcessor::layout() {
     num("adaptAmount", "Adapt Amount", 0, 100, 0.1f, 50, "%");
     flag("adaptLock", "Adapt Lock");
     flag("reelTouch", "Reel Touch");
-    num("varispeedRatio", "Varispeed", -1, 2, 0.001f, 1, "x");
+    num("varispeedRatio", "Varispeed", 0, 1, 0.001f, 1, "x");
     num("pitchDriftCents", "Pitch Drift", 0, 50, 0.1f, 0, "ct");
     num("reelReturnMs", "Reel Return", 50, 3000, 1, 400, "ms", 500);
     // ---- Eliya 377, appended at the end ----
     l.add(std::make_unique<C>(juce::ParameterID { "satMode", 3 }, "Saturation Mode",
-                              juce::StringArray { "TC-377 Warm", "Tape Drive", "Soft Tube", "Hard/Console", "Crisp 80s" }, 0));
+                              juce::StringArray { "TC-377 Warm", "Tape Drive", "Soft Tube", "Hard/Console", "Crisp 80s", "Low-Mid Beef" }, 0));
     l.add(std::make_unique<F>(juce::ParameterID { "drive", 3 }, "Drive", juce::NormalisableRange<float>(-12, 18, 0.1f), 0.0f,
                               juce::AudioParameterFloatAttributes().withLabel("dB")));
     l.add(std::make_unique<B>(juce::ParameterID { "tapeStop", 3 }, "Pause (Tape Stop)", false));
+    l.add(std::make_unique<C>(juce::ParameterID { "machine", 4 }, "Tape Machine",
+                              juce::StringArray { "TC-377 Classic", "Dirty / Lo-Fi", "Master Studio", "Vintage Console" }, 0));
+    l.add(std::make_unique<F>(juce::ParameterID { "lowMid", 4 }, "Low-Mid Beef", juce::NormalisableRange<float>(0, 12, 0.1f), 0.0f,
+                              juce::AudioParameterFloatAttributes().withLabel("dB")));
     return l;
 }
 
@@ -76,7 +80,7 @@ static const char* const kIds[] = {
     "echoMode", "delayTimeMs", "syncDivision", "feedback", "echoWear", "echoMix", "echoLowCut", "echoHighCut",
     "tapeEqEnabled", "tapeEqLow", "tapeEqHigh", "instrument", "style", "drivePreset", "listen", "listenMode",
     "adaptAmount", "adaptLock", "reelTouch", "varispeedRatio", "pitchDriftCents", "reelReturnMs",
-    "satMode", "drive", "tapeStop" };
+    "satMode", "drive", "tapeStop", "machine", "lowMid" };
 static_assert(std::size(kIds) == EliyaProcessor::numParams);
 
 EliyaProcessor::EliyaProcessor()
@@ -121,6 +125,7 @@ studio::StudioParams EliyaProcessor::readParams(double bpm) const {
     s.speed.driftCents = touch && !stop ? v(35) : 0.0;
     s.speed.returnMs = v(36);
     p.satMode = (int) v(37); s.driveDb = v(38);
+    p.machine = (int) v(40); p.lowMidDb = v(41);
     return s;
 }
 
@@ -156,7 +161,8 @@ void EliyaProcessor::timerCallback() {
     const auto a = adaptParams();
     if (rampSteps > 0) {
         --rampSteps;
-        const float t = 1.0f - (float) rampSteps / 15.0f;
+        const float x = 1.0f - (float) rampSteps / (float) kRampSteps, t = x * x * (3.0f - 2.0f * x);
+        changedAt = juce::Time::getMillisecondCounter();
         for (auto& r : ramp) {
             if (!a.lock) r.param->setValueNotifyingHost(r.from + (r.to - r.from) * t);
             if (rampSteps == 0) r.param->endChangeGesture();
@@ -175,16 +181,28 @@ void EliyaProcessor::timerCallback() {
 }
 
 void EliyaProcessor::startCalibration(const studio::Calibration& c) {
+    if (!c.apply) return;
     ramp.clear();
+    changed.clear();
     auto add = [this](const char* id, double plain) {
         auto* q = state.getParameter(id);
         const float to = q->convertTo0to1((float) plain);
-        if (std::abs(to - q->getValue()) > 0.004f) ramp.push_back({ q, q->getValue(), to });
+        if (std::abs(to - q->getValue()) > 0.004f) { ramp.push_back({ q, q->getValue(), to }); changed.add(id); }
     };
+    auto pick = [this](const char* id, int value) {          // switches jump, once
+        auto* q = state.getParameter(id);
+        const float to = q->convertTo0to1((float) value);
+        if (value < 0 || std::abs(to - q->getValue()) < 0.004f) return;
+        q->beginChangeGesture(); q->setValueNotifyingHost(to); q->endChangeGesture();
+        changed.add(id);
+    };
+    pick("machine", c.machine); pick("satMode", c.satMode);
     add("inL", c.inDb); add("inR", c.inDb); add("out", c.outDb); add("outR", c.outDb);
     add("drive", c.driveDb); add("sat", 100.0 * c.sat); add("bias", 100.0 * c.bias);
+    add("lowMid", c.lowMidDb); add("wow", c.wow); add("hiss", c.hiss);
     for (auto& r : ramp) r.param->beginChangeGesture();
-    rampSteps = ramp.empty() ? 0 : 15;                    // half a second
+    rampSteps = ramp.empty() ? 0 : kRampSteps;               // one second, so the knobs can be seen turning
+    changedAt = juce::Time::getMillisecondCounter();
 }
 
 void EliyaProcessor::getStateInformation(juce::MemoryBlock& data) {

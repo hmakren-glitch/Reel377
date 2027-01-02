@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Eliya377 VERSION 2.1.0 LANGUAGES C CXX)
+project(Eliya377 VERSION 2.2.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -24,7 +24,7 @@ juce_add_plugin(Eliya377
     COPY_PLUGIN_AFTER_BUILD FALSE)
 
 # Artwork is shared with v1 and only read.
-juce_add_binary_data(Eliya377Art SOURCES Assets/wood.jpg ../Assets/reel_l.png ../Assets/reel_r.png)
+juce_add_binary_data(Eliya377Art SOURCES Assets/plate.jpg Assets/knob.png ../Assets/reel_l.png ../Assets/reel_r.png)
 set_target_properties(Eliya377Art PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 target_sources(Eliya377 PRIVATE Source/PluginProcessor.cpp Source/PluginEditor.cpp)

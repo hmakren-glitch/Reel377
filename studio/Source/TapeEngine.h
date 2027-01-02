@@ -9,9 +9,8 @@
 namespace studio {
 
 constexpr double kPi = 3.14159265358979323846;
-constexpr int kOS = 4;                 // oversampling factor
-constexpr int kTaps = 129;             // linear-phase FIR, at the oversampled rate
-constexpr int kOsLatency = (kTaps - 1) / kOS;   // up + down, in base samples (= 32)
+constexpr int kOS = 4;                 // normal oversampling factor (Master machine uses 8)
+constexpr int kOsLatency = 32;         // up + down, in base samples, for every factor
 constexpr double kRefPeak = 0.125892541;        // 0 VU = sine at -18 dBFS peak
 
 struct Params {
@@ -31,7 +30,9 @@ struct Params {
     double wetTrim = 1.0;  // tape path only, used to level-compensate added drive
     bool tapeEq = false;   // only the eqLo..eqHi band reaches the saturator
     double eqLo = 120.0, eqHi = 6000.0;
-    int satMode = 0;       // 0 TC-377 Warm (= v1), 1 Tape Drive, 2 Soft Tube, 3 Hard/Console, 4 Crisp 80s
+    int machine = 0;       // 0 TC-377 Classic (= v1), 1 Dirty / Lo-Fi, 2 Master Studio, 3 Vintage Console
+    double lowMidDb = 0;   // 0..14 dB of saturated 120-450 Hz "beef"
+    int satMode = 0;       // 0 TC-377 Warm (= v1), 1 Tape Drive, 2 Soft Tube, 3 Hard/Console, 4 Crisp 80s, 5 Low-Mid Beef
 };
 
 struct Smoother {
@@ -80,9 +81,12 @@ struct Biquad {
     }
 };
 
-// Windowed-sinc 4x up/down sampler (Kaiser, cutoff at base Nyquist)
+// Windowed-sinc up/down sampler (Kaiser, cutoff at base Nyquist), polyphase.
+template <int M>
 struct Oversampler {
-    std::array<double, kTaps> h{}, up{}, down{};
+    static constexpr int kTaps = 32 * M + 1, kBase = 33;
+    std::array<double, kTaps> h{}, down{};
+    std::array<double, kBase> up{};
     int upPos = 0, downPos = 0;
     static double bessel0(double x) {
         double s = 1, t = 1;
@@ -90,31 +94,40 @@ struct Oversampler {
         return s;
     }
     void prepare() {
-        const double beta = 8.0, fc = 0.5 / kOS;
+        const double beta = 8.0, fc = 0.5 / M;
         const int m = (kTaps - 1) / 2;
         double sum = 0;
         for (int n = 0; n < kTaps; ++n) {
             const double k = n - m, r = k / m;
             const double sinc = (n == m) ? 2 * fc : std::sin(2 * kPi * fc * k) / (kPi * k);
-            h[n] = sinc * bessel0(beta * std::sqrt(std::max(0.0, 1 - r * r))) / bessel0(beta);
-            sum += h[n];
+            h[(size_t) n] = sinc * bessel0(beta * std::sqrt(std::max(0.0, 1 - r * r))) / bessel0(beta);
+            sum += h[(size_t) n];
         }
         for (auto& c : h) c /= sum;
         reset();
     }
     void reset() { up.fill(0); down.fill(0); upPos = downPos = 0; }
-    static void push(std::array<double, kTaps>& b, int& p, double x) { b[p] = x; p = (p + 1) % kTaps; }
-    double dot(const std::array<double, kTaps>& b, int p) const {
-        double y = 0; int i = p;
-        for (int n = 0; n < kTaps; ++n) { i = (i == 0) ? kTaps - 1 : i - 1; y += h[n] * b[i]; }
-        return y;
+    void upsample(double x, double out[M]) {
+        up[(size_t) upPos] = x * M;
+        upPos = (upPos + 1) % kBase;
+        for (int j = 0; j < M; ++j) {
+            double y = 0; int i = upPos;
+            for (int n = j; n < kTaps; n += M) { i = (i == 0) ? kBase - 1 : i - 1; y += h[(size_t) n] * up[(size_t) i]; }
+            out[j] = y;
+        }
     }
-    void upsample(double x, double out[kOS]) {
-        for (int j = 0; j < kOS; ++j) { push(up, upPos, j == 0 ? x * kOS : 0.0); out[j] = dot(up, upPos); }
-    }
-    double downsample(const double in[kOS]) {
+    double downsample(const double in[M]) {
         double y = 0;
-        for (int j = 0; j < kOS; ++j) { push(down, downPos, in[j]); if (j == 0) y = dot(down, downPos); }
+        for (int j = 0; j < M; ++j) {
+            down[(size_t) downPos] = in[j];
+            downPos = (downPos + 1) % kTaps;
+            if (j == 0) {
+                const int tail = downPos;                        // two straight runs instead of a modulo per tap
+                int n = 0;
+                for (int i = tail - 1; i >= 0; --i) y += h[(size_t) n++] * down[(size_t) i];
+                for (int i = kTaps - 1; i >= tail; --i) y += h[(size_t) n++] * down[(size_t) i];
+            }
+        }
         return y;
     }
 };
@@ -155,6 +168,20 @@ constexpr double kDrive[2]   = { 3.0, 2.6 };                   // tuned for ~1.2
 constexpr double kBiasShelfHz[3] = { 6000, 4000, 2500 };       // slower tape: bias reaches lower
 constexpr double kBiasShelfDb = 3.5;                           // +/- treble at full under/over bias
 
+// Machine profiles: trims and offsets on top of the same controls. Sound design choices informed by
+// general tape behaviour (bias, head bump, asymmetry, bandwidth); not measurements of any machine.
+struct Machine {
+    double bias, sat, drive, asym, wow, hiss, lfHz, hfHz, bumpDb, lowMidDb, comp, preamp;   // Hz 0 = the TC-377 figures
+};
+constexpr Machine kMachines[4] = {
+    //  bias    sat  drive  asym   wow  hiss   lf     hf    bump  mid  comp  pre
+    {  0.00, 0.00, 1.00,  0.00, 1.00, 1.00,   0,      0,  0.0, 0.0, 0.0, 1.0 },   // TC-377 Classic
+    { -0.45, 0.20, 1.50,  0.16, 2.80, 3.00,  70,   6500,  1.0, 0.0, 0.0, 1.0 },   // Dirty / Lo-Fi Reel
+    {  0.20, 0.00, 0.45, -0.01, 0.15, 0.08,  14,  28000, -1.1, 0.0, 0.0, 0.4 },   // Master Studio
+    {  0.00, 0.05, 1.10,  0.22, 1.30, 1.40,  42,  12500,  1.4, 1.2, 0.9, 1.0 },   // Vintage 60s-70s Console
+};
+
+template <int M>
 class Channel {
 public:
     void prepare(double fs, int latency) {
@@ -165,7 +192,8 @@ public:
     }
     void reset() {
         os.reset(); dry.reset(); line.reset();
-        for (auto* f : { &pre, &de, &lp, &hp, &bump, &dc, &biasEq, &air }) f->reset();
+        for (auto* f : { &pre, &de, &lp, &hp, &bump, &dc, &biasEq, &air, &mid }) f->reset();
+        beefSplit[0].reset(); beefSplit[1].reset(); beefSplit[2].reset(); beefW = 0; comp = 0;
         prevX = prevBand = 0; low = env = 0;
         for (auto* f : { &xLo, &xHi, &apHi }) f->reset();
     }
@@ -201,36 +229,49 @@ public:
             r = (r - d * knee * std::tanh(r / knee)) / (1.0 - 0.5 * d);
         }
         const double dr = drive * (1.0 + 2.0 * sat) * (1.0 + 0.5 * under - 0.3 * over); // saturation point
-        const double b = std::max(0.0, 0.03 + 0.05 * bias);        // even harmonics
+        const double b = std::max(0.0, 0.03 + 0.05 * bias) + asym;  // even harmonics
         const double y = curve(mode, r, dr, b);
         return modeFade > 0 ? y + modeFade * (curve(oldMode, r, dr, b) - y) : y;
     }
-    void setVoicing(double fsOs, int speed, int tape) {
+    void setVoicing(double fsOs, int speed, int tape, const Machine& m) {
         const double tau = kEqTau[speed], t2 = tau / (tape ? 3.5 : 4.0);
         pre.shelf(fsOs, tau, t2, false);     // record EQ into the "tape"
         de.shelf(fsOs, tau, t2, true);       // exact inverse on playback
-        lp.lowpass(fsOs, kHfLimit[tape][speed], 0.7071);
-        hp.highpass(fsOs, kLfLimit[tape][speed] * 0.65, 0.7071);
-        bump.peak(fsOs, kBumpHz[speed], 1.1, kBumpDb[speed] * (tape ? 0.85 : 1.0));
+        const double speedScale = speed == 0 ? 1.0 : speed == 1 ? 0.75 : 0.55;
+        lp.lowpass(fsOs, m.hfHz > 0 ? m.hfHz * speedScale : kHfLimit[tape][speed], 0.7071);
+        hp.highpass(fsOs, m.lfHz > 0 ? m.lfHz : kLfLimit[tape][speed] * 0.65, 0.7071);
+        bump.peak(fsOs, kBumpHz[speed], 1.1, kBumpDb[speed] * (tape ? 0.85 : 1.0) + m.bumpDb);
         dc.highpass(fsOs, 5.0, 0.7071);
+        mid.peak(fsOs, 300.0, 0.7, m.lowMidDb);
+        hasMid = m.lowMidDb != 0;
+        asym = m.asym; compAmount = m.comp; preDrive = 0.35 * m.preamp;
+        compUp = 1.0 - std::exp(-1.0 / (0.004 * fsOs)); compDown = 1.0 - std::exp(-1.0 / (0.12 * fsOs));
+        beefSplit[0].set(fsOs, 120.0); beefSplit[1].set(fsOs, 450.0); beefSplit[2].set(fsOs, 450.0);
+    }
+    // Extra saturated 120-450 Hz. Linkwitz-Riley split, so the sub and the top pass through flat.
+    double beef(double y) {
+        const double lo = beefSplit[0].low(y), rest = beefSplit[0].high(y);
+        const double body = beefSplit[1].low(rest), top = beefSplit[1].high(rest);
+        const double sum = beefSplit[2].low(lo) + beefSplit[2].high(lo) + top + beefGain * std::tanh(2.5 * body) / 2.5;
+        return y + beefW * (sum - y);
     }
     static double shape(double x, double a, double b) {
         const double t = std::tanh(b);
         return (std::tanh(a * x + b) - t) / (a * (1 - t * t));   // unity small-signal gain
     }
     // Returns the signal on the record/playback path, OS latency included.
-    double tapeSample(double x, double drive, double tapeMix, double bias, double sat, double eqMix, double hfAllowed) {
-        double up[kOS];
+    double tapeSample(double x, double drive, double tapeMix, double bias, double recBias, double sat, double eqMix, double hfAllowed) {
+        double up[M];
         os.upsample(x, up);
         for (double& s : up) {
-            const double preamp = shape(s, 0.35, 0.02);          // always in circuit
+            const double preamp = shape(s, preDrive, 0.02);      // always in circuit
             const double r = pre.process(preamp);
             double sum = 0;
-            if (eqMix < 1.0) sum = record(r, prevX, drive, bias, sat);
+            if (eqMix < 1.0) sum = record(r, prevX, drive, recBias, sat);
             if (eqMix > 0.0) {                                    // saturate the chosen band only
                 const double lo = xLo.low(r), rest = xLo.high(r);
-                const double mid = xHi.low(rest), top = xHi.high(rest);
-                const double split = apHi.low(lo) + apHi.high(lo) + top + record(mid, prevBand, drive, bias, sat);
+                const double band = xHi.low(rest), top = xHi.high(rest);
+                const double split = apHi.low(lo) + apHi.high(lo) + top + record(band, prevBand, drive, recBias, sat);
                 sum = eqMix >= 1.0 ? split : sum + eqMix * (split - sum);
                 if (eqMix >= 1.0) prevX = r;
             }
@@ -238,16 +279,27 @@ public:
             y = lp.process(hp.process(bump.process(y)));
             y = biasEq.process(y);
             if (airDb > 0) y = air.process(y);
+            if (hasMid) y = mid.process(y);
+            if (beefW > 0) y = beef(y);
             low += split * (y - low);                         // level-dependent treble loss
             const double hf = y - low;
             env += (std::abs(hf) > env ? 0.25 : release) * (std::abs(hf) - env);
             const double k = (4.0 * sat + 3.0 * std::max(0.0, bias)) * hfAllowed * (1.0 - 0.25 * airDb);   // Crisp keeps its top
             y -= hf * (1.0 - 1.0 / (1.0 + k * env));
+            if (compAmount > 0) {                              // gentle peak compression
+                const double level = std::abs(y);
+                comp += (level > comp ? compUp : compDown) * (level - comp);
+                y /= 1.0 + compAmount * std::max(0.0, comp - 0.08);
+            }
             s = dc.process(preamp + tapeMix * (y - preamp));
         }
         return os.downsample(up);
     }
-    Oversampler os; Delay dry, line;
+    Oversampler<M> os; Delay dry, line;
+    Biquad mid;
+    std::array<LR4, 3> beefSplit;
+    double beefW = 0, beefGain = 1, asym = 0, compAmount = 0, compUp = 0, compDown = 0, comp = 0, preDrive = 0.35;
+    bool hasMid = false;
     Biquad pre, de, lp, hp, bump, dc, biasEq, air;
     int mode = 0, oldMode = 0;
     double modeFade = 0, airDb = 0;
@@ -255,9 +307,20 @@ public:
     double prevX = 0, prevBand = 0, low = 0, env = 0, split = 0, release = 0;
 };
 
-class Engine {
+struct Machinery {                       // lets the host chain crossfade between machines
+    virtual ~Machinery() = default;
+    virtual void prepare(double) = 0;
+    virtual void reset() = 0;
+    virtual void setParams(const Params&) = 0;
+    virtual void process(double*, double*, int) = 0;
+    virtual float vuDb(int) const = 0;
+    virtual int getLatency() const = 0;
+};
+
+template <int M>
+class Engine : public Machinery {
 public:
-    void prepare(double sampleRate) {
+    void prepare(double sampleRate) override {
         fs = sampleRate;
         baseDelay = (int) std::lround(0.004 * fs);              // room for wow & flutter
         latency = kOsLatency + baseDelay;
@@ -265,21 +328,22 @@ public:
         for (auto* s : smoothers()) s->prepare(fs, 0.02);
         bypassStep = 1.0 / (0.01 * fs);
         vuA = 1.0 - std::exp(-1.0 / (0.065 * fs));              // ~300 ms to 99 %
-        eqOn.prepare(fs, 0.01); eqLo.prepare(fs, 0.03); eqHi.prepare(fs, 0.03);
+        eqOn.prepare(fs, 0.01); eqLo.prepare(fs, 0.03); eqHi.prepare(fs, 0.03); beefDb.prepare(fs, 0.02);
+        machine = -1;
         speed = tape = -1;
         first = true;
         reset();
     }
-    void reset() {
+    void reset() override {
         for (auto& c : ch) c.reset();
         phase.fill(0); noise1 = noise2 = mod = 0; vu = { 0, 0 }; rng = 0x1234567u;
         control = 0; eqBias = 99; first = true; setLo = setHi = -1; eqWas = false;
         satMode = -1; modeFade = 0;
     }
-    int getLatency() const { return latency; }
-    float vuDb(int c) const { return (float) (20 * std::log10(std::max(1e-6, vu[(size_t) c] / (kRefPeak * 2 / kPi)))); }
+    int getLatency() const override { return latency; }
+    float vuDb(int c) const override { return (float) (20 * std::log10(std::max(1e-6, vu[(size_t) c] / (kRefPeak * 2 / kPi)))); }
 
-    void setParams(const Params& p) {
+    void setParams(const Params& p) override {
         gL.target = p.inGainL; gR.target = p.inGainR; gOut.target = p.outGain;
         gOutR.target = p.outGainR; bias.target = p.bias; sat.target = p.sat;
         bypassTarget = p.bypass ? 1.0 : 0.0;
@@ -289,24 +353,28 @@ public:
         mix.target = p.mix; hiss.target = p.hiss; wow.target = p.wow;
         monitor.target = p.tapeMonitor ? 1.0 : 0.0;
         drive.target = kDrive[p.tape];
-        const int wanted = std::clamp(p.satMode, 0, 4);
+        const int wanted = p.satMode == 5 ? 0 : std::clamp(p.satMode, 0, 4);   // Beef = Warm curve + the band
         if (satMode < 0) { satMode = oldMode = wanted; modeFade = 0; for (auto& c : ch) applyMode(c); }
         else if (wanted != satMode && modeFade <= 0) { oldMode = satMode; satMode = wanted; modeFade = 1.0; }
-        if (p.speed != speed || p.tape != tape) {
-            speed = p.speed; tape = p.tape;
-            for (auto& c : ch) c.setVoicing(fs * kOS, speed, tape);
+        const int wantedMachine = std::clamp(p.machine, 0, 3);
+        beefDb.target = std::clamp(p.lowMidDb + (p.satMode == 5 ? 6.0 : 0.0), 0.0, 14.0);
+        if (p.speed != speed || p.tape != tape || wantedMachine != machine) {
+            speed = p.speed; tape = p.tape; machine = wantedMachine;
+            for (auto& c : ch) c.setVoicing(fs * M, speed, tape, kMachines[machine]);
             eqBias = 99;                                    // retune the bias shelf
         }
         if (first) {
             for (auto* s : smoothers()) s->snap(s->target);
             bypassMix = bypassTarget;
-            eqOn.snap(eqOn.target); eqLo.snap(eqLo.target); eqHi.snap(eqHi.target);
+            eqOn.snap(eqOn.target); eqLo.snap(eqLo.target); eqHi.snap(eqHi.target); beefDb.snap(beefDb.target);
             first = false;
         }
     }
 
+    void process(double* left, double* right, int n) override { run(left, right, n); }
     template <typename Sample>
-    void process(Sample* left, Sample* right, int n) {
+    void run(Sample* left, Sample* right, int n) {
+        const Machine& mc = kMachines[std::max(0, machine)];
         for (int i = 0; i < n; ++i) {
             const double g[2] = { gL.next(), gR.next() };
             const double out[2] = { gOut.next(), gOutR.next() };
@@ -317,11 +385,18 @@ public:
                 control = 31;
                 if (std::abs(bs - eqBias) > 1e-4 || (bias.target == 0 && eqBias != 0 && std::abs(bs) < 1e-4)) {
                     eqBias = std::abs(bs) < 1e-4 ? 0.0 : bs;
-                    for (auto& c : ch) c.setBiasEq(fs * kOS, speed, eqBias);
+                    for (auto& c : ch) c.setBiasEq(fs * M, speed, eqBias);
                 }
             }
             if (modeFade > 0) modeFade = std::max(0.0, modeFade - 1.0 / (0.02 * fs));
             for (auto& c : ch) applyMode(c);
+            const double bf = beefDb.next();
+            const double beefW = bf < 0.005 ? 0.0 : std::min(1.0, bf / 0.5);
+            for (auto& c : ch) {
+                if (beefW == 0 && c.beefW > 0) for (auto& f : c.beefSplit) f.reset();
+                c.beefW = beefW;
+                if ((control & 7) == 0) c.beefGain = std::pow(10.0, bf / 20.0);
+            }
             const double biasNow = std::abs(bs) < 1e-4 ? 0.0 : bs;
             const double wt = wetTrim.next();
             double em = eqOn.next(), lo = eqLo.next(), hi = eqHi.next();
@@ -330,7 +405,7 @@ public:
                 if (!eqWas) { for (auto& c : ch) c.resetCrossover(); setLo = -1; }
                 if ((control == 31 || setLo < 0) && (std::abs(lo - setLo) > 0.5 || std::abs(hi - setHi) > 0.5)) {
                     setLo = lo; setHi = hi;
-                    for (auto& c : ch) c.setCrossover(fs * kOS, lo, std::max(hi, lo * 1.5));
+                    for (auto& c : ch) c.setCrossover(fs * M, lo, std::max(hi, lo * 1.5));
                 }
             }
             eqWas = em > 0;
@@ -338,7 +413,9 @@ public:
             const double m = mix.next(), h = hiss.next(), w = wow.next();
             const double mon = monitor.next(), drv = drive.next();
             // slew limit avoids clicks when the speed selector is switched
-            mod += std::clamp(transportDelay() * w * mon - mod, -0.01, 0.01); // samples, shared: one tape
+            double shake = transportDelay() * w * mc.wow * mon;
+            if (mc.wow != 1.0) shake = std::clamp(shake, 2.0 - baseDelay, baseDelay - 2.0);
+            mod += std::clamp(shake - mod, -0.01, 0.01); // samples, shared: one tape
             Sample* io[2] = { left, right };
             for (int c = 0; c < 2; ++c) {
                 if (io[c] == nullptr) continue;
@@ -346,8 +423,10 @@ public:
                 double in = io[c][i];
                 if (!std::isfinite(in)) in = 0;
                 chn.dry.push(in);
-                double y = chn.tapeSample(in * g[c], drv, mon, biasNow, st < 1e-4 ? 0.0 : st, em, hfAllowed);
-                y += mon * h * whiteNoise() * kRefPeak * 0.7071 * std::pow(10.0, -kSnrDb[tape] / 20) * 1.732;
+                const double recBias = std::clamp(biasNow + mc.bias, -1.0, 1.0);
+                const double recSat = std::min(1.0, (st < 1e-4 ? 0.0 : st) + mc.sat);
+                double y = chn.tapeSample(in * g[c], drv * mc.drive, mon, biasNow, recBias, recSat, em, hfAllowed);
+                y += mon * h * mc.hiss * whiteNoise() * kRefPeak * 0.7071 * std::pow(10.0, -kSnrDb[tape] / 20) * 1.732;
                 chn.line.push(y);
                 y = chn.line.read(std::max(1.0, baseDelay + mod));
                 vu[(size_t) c] += vuA * (std::abs(y) - vu[(size_t) c]);
@@ -359,12 +438,12 @@ public:
     }
 
 private:
-    void applyMode(Channel& c) {
+    void applyMode(Channel<M>& c) {
         c.mode = satMode; c.oldMode = oldMode; c.modeFade = modeFade;
         const double air = 3.5 * ((satMode == 4 ? 1.0 - modeFade : 0.0) + (oldMode == 4 ? modeFade : 0.0));
         if (std::abs(air - c.airDb) > 0.05 || (air == 0 && c.airDb != 0)) {
             c.airDb = air;
-            c.air.highShelf(fs * kOS, 5000.0, air);
+            c.air.highShelf(fs * M, 5000.0, air);
         }
     }
     std::array<Smoother*, 12> smoothers() { return { &wetTrim, &gL, &gR, &gOut, &gOutR, &mix, &hiss, &wow, &monitor, &drive, &bias, &sat }; }
@@ -401,8 +480,9 @@ private:
     std::uint32_t rng = 0x1234567u;
     std::array<double, 5> phase{};
     std::array<double, 2> vu{};
-    std::array<Channel, 2> ch;
-    Smoother wetTrim, eqOn, eqLo, eqHi;
+    std::array<Channel<M>, 2> ch;
+    Smoother wetTrim, eqOn, eqLo, eqHi, beefDb;
+    int machine = -1;
     double setLo = -1, setHi = -1;
     bool eqWas = false;
     int satMode = -1, oldMode = 0;

@@ -23,42 +23,47 @@ inline void hostMenu(juce::Component& c, juce::AudioProcessorValueTreeState& s, 
 }
 
 struct Look : juce::LookAndFeel_V4 {
+    juce::Image knob;
     Look() {
         setColour(juce::Slider::textBoxTextColourId, cream);
         setColour(juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
         setColour(juce::ComboBox::backgroundColourId, juce::Colour(0xff222224));
         setColour(juce::ComboBox::textColourId, cream);
+        setColour(juce::ComboBox::outlineColourId, juce::Colour(0xff55524c));
         setColour(juce::PopupMenu::backgroundColourId, juce::Colour(0xff222224));
         setColour(juce::TextButton::buttonColourId, juce::Colour(0xff222224));
         setColour(juce::TextButton::textColourOffId, cream);
     }
     juce::Label* createSliderTextBox(juce::Slider& s) override {
         auto* l = LookAndFeel_V4::createSliderTextBox(s);
-        l->setFont(font(juce::jmax(14.0f, (float) s.getTextBoxHeight() * 0.88f)));
+        l->setFont(font(juce::jmax(14.0f, (float) s.getTextBoxHeight() * 0.84f)));
         l->setMinimumHorizontalScale(0.8f);
         return l;
     }
     juce::Font getPopupMenuFont() override { return font(17.0f); }
-    void drawRotarySlider(juce::Graphics& g, int x, int y, int w, int h, float pos, float a0, float a1, juce::Slider&) override {
+    // The knob art carries its own contact and drop shadow; only the index line turns.
+    void cap(juce::Graphics& g, juce::Point<float> c, float r, float angle) const {
+        const float size = 2.0f * r / 0.664f;
+        g.drawImage(knob, juce::Rectangle<float>(size, size).withCentre(c));
+        g.setColour(ink);
+        g.drawLine({ c.getPointOnCircumference(r * 0.30f, angle), c.getPointOnCircumference(r * 0.72f, angle) }, juce::jmax(2.0f, r * 0.11f));
+        g.setColour(juce::Colours::white.withAlpha(0.75f));
+        g.drawLine({ c.getPointOnCircumference(r * 0.82f, angle), c.getPointOnCircumference(r * 0.98f, angle) }, juce::jmax(1.5f, r * 0.08f));
+    }
+    void drawRotarySlider(juce::Graphics& g, int x, int y, int w, int h, float pos, float a0, float a1, juce::Slider& s) override {
         const auto area = juce::Rectangle<int>(x, y, w, h).toFloat();
         const auto c = area.getCentre();
-        const float r = juce::jmin(area.getWidth(), area.getHeight()) * 0.5f - 2.0f;
-        g.setColour(cream.withAlpha(0.8f));
-        for (int i = 0; i <= 8; ++i) {
-            const float t = a0 + (a1 - a0) * (float) i / 8.0f;
-            g.drawLine({ c.getPointOnCircumference(r * 0.86f, t), c.getPointOnCircumference(r, t) }, juce::jmax(1.0f, r * 0.04f));
+        float r = (float) s.getProperties().getWithDefault("r", 0.0f);
+        if (r <= 0) {                                   // compact view: draw the scale too
+            const float outer = juce::jmin(area.getWidth(), area.getHeight()) * 0.5f - 2.0f;
+            g.setColour(cream.withAlpha(0.8f));
+            for (int i = 0; i <= 8; ++i) {
+                const float t = a0 + (a1 - a0) * (float) i / 8.0f;
+                g.drawLine({ c.getPointOnCircumference(outer * 0.86f, t), c.getPointOnCircumference(outer, t) }, juce::jmax(1.0f, outer * 0.04f));
+            }
+            r = outer * 0.74f;
         }
-        cap(g, c, r * 0.76f, a0 + pos * (a1 - a0));
-    }
-    static void cap(juce::Graphics& g, juce::Point<float> c, float r, float angle) {
-        auto disc = [&](float rr, float dx, float dy) { return juce::Rectangle<float>(2 * rr, 2 * rr).withCentre(c.translated(dx, dy)); };
-        g.setColour(juce::Colours::black.withAlpha(0.4f)); g.fillEllipse(disc(r, r * 0.06f, r * 0.14f));
-        g.setGradientFill({ juce::Colour(0xff55555a), c.x - r, c.y - r, juce::Colour(0xff0c0c0d), c.x + r, c.y + r, false });
-        g.fillEllipse(disc(r, 0, 0));
-        g.setGradientFill({ juce::Colour(0xfffaf9f5), c.x - r * 0.6f, c.y - r * 0.7f, juce::Colour(0xff77746d), c.x + r * 0.6f, c.y + r * 0.7f, false });
-        g.fillEllipse(disc(r * 0.72f, 0, 0));
-        g.setColour(ink);
-        g.drawLine({ c.getPointOnCircumference(r * 0.28f, angle), c.getPointOnCircumference(r * 0.97f, angle) }, juce::jmax(2.0f, r * 0.11f));
+        cap(g, c, r, a0 + pos * (a1 - a0));
     }
 };
 
@@ -70,12 +75,15 @@ public:
         auto* q = s.getParameter(i);
         setDoubleClickReturnValue(true, q->convertFrom0to1(q->getDefaultValue()));
         const auto unit = q->getLabel();
-        textFromValueFunction = [unit](double v) { return juce::String(v, std::abs(v) >= 100 ? 0 : 1) + " " + unit; };
+        textFromValueFunction = [unit](double v) { return juce::String(v, std::abs(v) >= 100 ? 0 : unit == "x" ? 2 : 1) + " " + unit; };
         updateText();
         setTitle(q->getName(64));
+        setTooltip(q->getName(64));
+        setPaintingIsUnclipped(true);                   // shadows fall outside the bounds
     }
+    void setTextHeight(int h) { textH = h; resized(); }
     void resized() override {
-        setTextBoxStyle(juce::Slider::TextBoxBelow, false, getWidth(), juce::jmax(16, getHeight() / 6));
+        setTextBoxStyle(juce::Slider::TextBoxBelow, false, getWidth(), textH > 0 ? textH : juce::jmax(16, getHeight() / 6));
         juce::Slider::resized();
     }
     void mouseDown(const juce::MouseEvent& e) override { if (e.mods.isPopupMenu()) hostMenu(*this, state, id); else juce::Slider::mouseDown(e); }
@@ -83,13 +91,21 @@ public:
     juce::AudioProcessorValueTreeState& state;
     const juce::String id;
 private:
+    int textH = 0;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> att;
 };
 
-// Any parameter shown as a switch or a selector.
+// Any parameter shown as a switch or a selector. Positions for the full view are in face pixels.
 class Choice : public juce::Component, public juce::SettableTooltipClient {
 public:
     enum Style { lamp, lever, selector };
+    struct Art {
+        juce::Point<float> knob;  float radius = 0;      // selector knob, or lever centre
+        juce::Rectangle<float> list;                     // selector rows
+        juce::Point<float> first, second;                // lever labels (top, bottom)
+        int upValue = 1;                                 // lever position that points up
+        bool silver = false;
+    };
     Choice(juce::AudioProcessorValueTreeState& s, const juce::String& i, Style st, juce::StringArray names = {})
         : state(s), id(i), style(st), items(names.isEmpty() ? s.getParameter(i)->getAllValueStrings() : names),
           att(*s.getParameter(i), [this](float v) { value = juce::roundToInt(v); repaint(); }, nullptr) {
@@ -97,13 +113,21 @@ public:
         setTooltip(getTitle());
         att.sendInitialUpdate();
     }
+    Art art;
+    juce::Rectangle<int> fullBounds() const {
+        juce::Rectangle<float> r;
+        if (style == lamp) r = juce::Rectangle<float>(124, 124).withCentre(art.knob);
+        else if (style == lever)
+            r = juce::Rectangle<float>(52, 120).withCentre(art.knob)
+                    .getUnion(juce::Rectangle<float>(100, 30).withCentre(art.first))
+                    .getUnion(juce::Rectangle<float>(100, 30).withCentre(art.second));
+        else r = juce::Rectangle<float>(art.radius * 2.6f, art.radius * 2.6f).withCentre(art.knob).getUnion(art.list);
+        return r.getSmallestIntegerContainer();
+    }
     void setCompact(bool c) { compact = c; repaint(); }
     int index() const { return value; }
     void choose(int v) { att.setValueAsCompleteGesture((float) juce::jlimit(0, count() - 1, v)); }
-    void click() {                                   // what a plain click on the control does
-        if (style == selector && (compact || count() > 2)) choose((value + 1) % count());
-        else choose(1 - value);
-    }
+    void click() { choose(style == selector ? (value + 1) % count() : 1 - value); }
     void mouseDown(const juce::MouseEvent& e) override {
         if (e.mods.isPopupMenu()) { hostMenu(*this, state, id); return; }
         if (style != selector) { choose(1 - value); return; }
@@ -113,58 +137,84 @@ public:
             juce::Component::SafePointer<Choice> safe(this);
             m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(this),
                             [safe](int r) { if (safe != nullptr && r > 0) safe->choose(r - 1); });
-        } else if (e.position.x > (float) getWidth() * split)
-            choose((int) (e.position.y / ((float) getHeight() / (float) count())));
+            return;
+        }
+        const auto p = e.position + getPosition().toFloat();
+        if (art.list.contains(p)) choose((int) ((p.y - art.list.getY()) / (art.list.getHeight() / (float) count())));
         else click();
     }
     void mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails& w) override {
         if (style == selector && w.deltaY != 0) choose(value + (w.deltaY > 0 ? -1 : 1));
     }
-    void paint(juce::Graphics& g) override {
+    void paint(juce::Graphics& g) override { if (compact) paintCompact(g); else paintFull(g); }
+
+private:
+    static void lampBody(juce::Graphics& g, juce::Rectangle<float> sq, bool on) {
+        const float side = sq.getWidth();
+        g.setColour(juce::Colours::black.withAlpha(0.35f)); g.fillRoundedRectangle(sq.translated(4, 8), 9.0f);
+        if (on) { g.setColour(gold.withAlpha(0.30f)); g.fillRoundedRectangle(sq.expanded(side * 0.13f), side * 0.18f); }
+        g.setGradientFill({ juce::Colour(0xff47474a), sq.getX(), sq.getY(), juce::Colour(0xff0b0b0c), sq.getRight(), sq.getBottom(), false });
+        g.fillRoundedRectangle(sq, 8.0f);
+        const auto lens = sq.reduced(side * 0.13f);
+        g.setGradientFill({ on ? juce::Colour(0xfffff6d8) : juce::Colour(0xffc9c6be), lens.getCentreX(), lens.getCentreY(),
+                            on ? juce::Colour(0xffe89a28) : juce::Colour(0xff77746d), lens.getX(), lens.getY(), true });
+        g.fillRoundedRectangle(lens, 6.0f);
+        g.setColour(juce::Colours::black.withAlpha(0.5f)); g.drawRoundedRectangle(lens, 6.0f, 2.0f);
+    }
+    static void stick(juce::Graphics& g, juce::Point<float> c, float h, bool up) {
+        const juce::Rectangle<float> slot = juce::Rectangle<float>(h * 0.42f, h).withCentre(c);
+        g.setGradientFill({ juce::Colour(0xfff4f3ee), slot.getX(), slot.getY(), juce::Colour(0xff77746d), slot.getRight(), slot.getBottom(), false });
+        g.fillRoundedRectangle(slot.expanded(5), slot.getWidth() * 0.6f);
+        g.setColour(juce::Colour(0xff121213)); g.fillRoundedRectangle(slot, slot.getWidth() * 0.5f);
+        const auto tip = c.translated(0, up ? -h * 0.42f : h * 0.42f);
+        g.setColour(juce::Colours::black.withAlpha(0.35f)); g.drawLine({ c.translated(6, 9), tip.translated(8, 12) }, h * 0.23f);
+        g.setGradientFill({ juce::Colour(0xfff6f5f1), c.x - h * 0.12f, c.y, juce::Colour(0xff6d6a63), c.x + h * 0.14f, c.y, false });
+        g.drawLine({ c, tip }, h * 0.22f);
+        g.fillEllipse(juce::Rectangle<float>(h * 0.28f, h * 0.28f).withCentre(tip));
+    }
+    void paintFull(juce::Graphics& g) {
+        const auto o = getPosition().toFloat();
+        const auto& look = static_cast<Look&>(getLookAndFeel());
+        const auto c = art.knob - o;
+        if (style == lamp) { lampBody(g, juce::Rectangle<float>(96, 96).withCentre(c), value > 0); return; }
+        if (style == lever) {
+            stick(g, c, art.silver ? 92.0f : art.knob.x > 2300 ? 44.0f : 56.0f, value == art.upValue);
+            for (int v = 0; v < 2; ++v) {
+                const auto at = (v == art.upValue ? art.first : art.second) - o;
+                g.setColour(art.silver ? ink : cream); g.setFont(font(23.0f, v == value));
+                g.drawText(items[v], juce::Rectangle<float>(100, 28).withCentre(at), juce::Justification::centred);
+            }
+            return;
+        }
+        look.cap(g, c, art.radius, juce::MathConstants<float>::pi * (0.12f + 0.62f * (float) value / (float) juce::jmax(1, count() - 1)));
+        const auto list = art.list - o;
+        const float row = list.getHeight() / (float) count();
+        for (int i = 0; i < count(); ++i) {
+            const auto line = list.withY(list.getY() + row * (float) i).withHeight(row);
+            if (i == value) { g.setColour(gold.withAlpha(art.silver ? 0.55f : 0.30f)); g.fillRoundedRectangle(line.reduced(1.0f, 0.5f), 4.0f); }
+            g.setColour(art.silver ? ink : i == value ? juce::Colour(0xffffd995) : cream.withAlpha(0.85f));
+            g.setFont(font(juce::jmin(24.0f, row * 0.86f), i == value));
+            g.drawFittedText(items[i], line.reduced(8, 0).toNearestInt(), juce::Justification::centredLeft, 1, 0.75f);
+        }
+    }
+    void paintCompact(juce::Graphics& g) {
         const auto b = getLocalBounds().toFloat();
         const float h = b.getHeight(), w = b.getWidth();
         if (style == lamp) {
-            const float side = juce::jmin(w, h) * 0.62f;
-            auto sq = juce::Rectangle<float>(side, side).withCentre(b.getCentre().translated(0, -h * 0.08f));
-            if (value > 0) { g.setColour(gold.withAlpha(0.28f)); g.fillRoundedRectangle(sq.expanded(side * 0.2f), side * 0.2f); }
-            g.setColour(juce::Colour(0xff111112)); g.fillRoundedRectangle(sq.expanded(side * 0.07f), 6.0f);
-            g.setGradientFill({ value > 0 ? juce::Colour(0xfffff0c4) : juce::Colour(0xffd6d3cc), sq.getX(), sq.getY(),
-                                value > 0 ? juce::Colour(0xffe8961f) : juce::Colour(0xff77746d), sq.getRight(), sq.getBottom(), false });
-            g.fillRoundedRectangle(sq.reduced(side * 0.07f), 5.0f);
+            const float side = juce::jmin(w, h) * 0.60f;
+            lampBody(g, juce::Rectangle<float>(side, side).withCentre(b.getCentre().translated(0, -h * 0.1f)), value > 0);
             plate(g, items[value], b.withTrimmedTop(h * 0.76f));
         } else if (style == lever) {
-            const auto c = b.getCentre().translated(0, -h * 0.1f);
-            const float r = juce::jmin(w, h) * 0.24f;
-            juce::Path hex; hex.addPolygon(c, 6, r, 0.0f);
-            g.setGradientFill({ juce::Colour(0xffe2ded6), c.x - r, c.y - r, juce::Colour(0xff55524c), c.x + r, c.y + r, false });
-            g.fillPath(hex);
-            g.setColour(juce::Colour(0xff2c2a27)); g.fillEllipse(juce::Rectangle<float>(r, r).withCentre(c));
-            const auto tip = c.translated(0, value > 0 ? -r * 1.15f : r * 1.15f);
-            g.setColour(juce::Colour(0xff8a877f)); g.drawLine({ c, tip }, r * 0.45f);
-            g.setColour(juce::Colour(0xfff1eee7)); g.fillEllipse(juce::Rectangle<float>(r * 0.9f, r * 0.9f).withCentre(tip));
-            if (value > 0) { g.setColour(gold); g.fillEllipse(juce::Rectangle<float>(r * 0.4f, r * 0.4f).withCentre(c.translated(r * 1.7f, -r))); }
+            stick(g, b.getCentre().translated(0, -h * 0.12f), h * 0.42f, value == art.upValue);
             plate(g, items[value], b.withTrimmedTop(h * 0.76f));
-        } else if (compact) {
+        } else {
             auto r = b.withSizeKeepingCentre(w - 6, juce::jmin(h * 0.46f, 60.0f));
             g.setColour(juce::Colour(0xff111112)); g.fillRoundedRectangle(r, 7.0f);
             g.setColour(gold.withAlpha(0.8f)); g.drawRoundedRectangle(r, 7.0f, 1.5f);
             g.setColour(cream); g.setFont(font(juce::jmin(25.0f, r.getHeight() * 0.5f), true));
-            g.drawFittedText(items[value], r.reduced(8, 2).toNearestInt(), juce::Justification::centred, 2);
-        } else {
-            const float row = h / (float) count(), left = w * split;
-            const float r = juce::jmin(left * 0.42f, h * 0.34f);
-            Look::cap(g, { left * 0.5f, h * 0.5f }, r, juce::MathConstants<float>::pi * (0.15f + 0.7f * (float) value / (float) juce::jmax(1, count() - 1)));
-            for (int i = 0; i < count(); ++i) {
-                const juce::Rectangle<float> line(left, row * (float) i, w - left, juce::jmin(row, 40.0f));
-                const auto at = line.withY(row * (float) i + (row - line.getHeight()) * 0.5f);
-                if (i == value) { g.setColour(gold.withAlpha(0.25f)); g.fillRoundedRectangle(at.reduced(1), 4.0f); }
-                g.setColour(i == value ? juce::Colour(0xffffd27d) : dim);
-                g.setFont(font(juce::jmin(23.0f, row * 0.78f), i == value));
-                g.drawFittedText(items[i], at.reduced(6, 0).toNearestInt(), juce::Justification::centredLeft, 1, 0.7f);
-            }
+            g.drawFittedText(items[value], r.reduced(8, 2).toNearestInt(), juce::Justification::centred, 2, 0.75f);
         }
     }
-private:
     static void plate(juce::Graphics& g, const juce::String& t, juce::Rectangle<float> r) {
         r = r.withSizeKeepingCentre(r.getWidth() * 0.92f, juce::jmin(r.getHeight(), 32.0f));
         g.setColour(juce::Colour(0xcc111112)); g.fillRoundedRectangle(r, 5.0f);
@@ -172,7 +222,6 @@ private:
         g.drawFittedText(t, r.toNearestInt(), juce::Justification::centred, 1, 0.7f);
     }
     int count() const { return items.size(); }
-    static constexpr float split = 0.40f;
     juce::AudioProcessorValueTreeState& state;
     const juce::String id;
     const Style style;
@@ -194,7 +243,7 @@ public:
     void mouseDown(const juce::MouseEvent& e) override {
         if (e.mods.isPopupMenu()) { hostMenu(*this, proc.state, "varispeedRatio"); return; }
         if (!on()) { auto* q = proc.state.getParameter("reelTouch"); q->beginChangeGesture(); q->setValueNotifyingHost(1.0f); q->endChangeGesture(); }
-        held = true; moved = 0; last = position(e);
+        held = true; moved = 0; speed = 0; last = position(e);
         ratio()->beginChangeGesture(); set(0.0f); startTimerHz(60);
         repaint();
     }
@@ -228,13 +277,16 @@ private:
         const auto d = e.position - getLocalBounds().toFloat().getCentre();
         return std::atan2(d.x, -d.y);
     }
-    void set(float v) { ratio()->setValueNotifyingHost(ratio()->convertTo0to1(juce::jlimit(-1.0f, 2.0f, v))); }
-    void timerCallback() override { set(moved * 60.0f / 3.3f); moved = 0; }
+    void set(float v) { ratio()->setValueNotifyingHost(ratio()->convertTo0to1(juce::jlimit(0.0f, 1.0f, v))); }
+    void timerCallback() override {                      // mouse events are uneven: smooth the hand speed
+        speed += 0.18f * (moved * 60.0f / 3.3f - speed); moved = 0;
+        set(speed);
+    }
     void release() { if (!held) return; held = false; stopTimer(); set(1.0f); ratio()->endChangeGesture(); repaint(); }
     EliyaProcessor& proc;
     const bool reel;
     bool held = false;
-    float last = 0, moved = 0;
+    float last = 0, moved = 0, speed = 0;
 };
 } // namespace ui
 
@@ -253,7 +305,7 @@ private:
         void paint(juce::Graphics& g) override { editor.paintFace(g); }
         EliyaEditor& editor;
     };
-    struct Cell { juce::Component* comp; juce::String name; juce::Rectangle<int> full, compact; int group; };
+    struct Cell { juce::Component* comp; juce::String id, name; juce::Rectangle<int> full, compact; int group; };
 
     void timerCallback() override;
     void layout();
@@ -262,6 +314,7 @@ private:
     void paintCompact(juce::Graphics&);
     void paintMeter(juce::Graphics&, juce::Rectangle<float>, float db, const juce::String&);
     void paintEqGraph(juce::Graphics&, juce::Rectangle<float>);
+    void paintHighlights(juce::Graphics&);
     void paintStatus(juce::Graphics&, juce::Rectangle<int>);
     void stepPreset(int);
     void switchAB();
@@ -272,15 +325,16 @@ private:
     EliyaProcessor& proc;
     ui::Look look;
     Face face { *this };
-    juce::Image wood, reelL, reelR, brushed;
+    juce::Image plate, reelL, reelR;
     juce::OwnedArray<juce::Component> owned;
     std::vector<Cell> cells;
-    std::vector<std::pair<juce::String, juce::Component*>> byId;
     ui::Scratch reelPadL, reelPadR, strip;
     juce::TextButton prev { "<" }, next { ">" }, ab { "A/B" }, view { "COMPACT" }, resetCounter { "0" };
     juce::ComboBox scale;
     juce::TooltipWindow tips { this, 600 };
     bool compact = false;
-    float angleL = 0, angleR = 0;
+    float angleL = 0, angleR = 0, needleL = -60, needleR = -60;
+    juce::String lastLook;
+    bool glowing = false;
     double counter = 377;
 };
